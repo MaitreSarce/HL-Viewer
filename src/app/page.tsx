@@ -494,8 +494,13 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
   const [apiScanProgress, setApiScanProgress] = useState<ApiScanProgress | null>(null);
   const [apiScanStartedAt, setApiScanStartedAt] = useState<number | null>(null);
   const [apiScanElapsedMs, setApiScanElapsedMs] = useState(0);
+  const [analyzeStartedAt, setAnalyzeStartedAt] = useState<number | null>(null);
+  const [analyzeElapsedMs, setAnalyzeElapsedMs] = useState(0);
+  const [analyzeFinishedAt, setAnalyzeFinishedAt] = useState<number | null>(null);
   const [autoContinueApi, setAutoContinueApi] = useState(false);
   const [autoContinueKick, setAutoContinueKick] = useState(0);
+  const [nextAutoContinueAt, setNextAutoContinueAt] = useState<number | null>(null);
+  const [autoContinueRemainingMs, setAutoContinueRemainingMs] = useState(0);
   const [autoScanComplete, setAutoScanComplete] = useState(false);
   const [autoScanBlocked, setAutoScanBlocked] = useState(false);
   const apiScanIdRef = useRef(createApiScanId());
@@ -513,11 +518,19 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
   const setAutoScanCompleteState = useCallback((complete: boolean) => {
     autoScanCompleteRef.current = complete;
     setAutoScanComplete(complete);
+    if (complete) {
+      setNextAutoContinueAt(null);
+      setAutoContinueRemainingMs(0);
+    }
   }, []);
 
   const setAutoScanBlockedState = useCallback((blocked: boolean) => {
     autoScanBlockedRef.current = blocked;
     setAutoScanBlocked(blocked);
+    if (blocked) {
+      setNextAutoContinueAt(null);
+      setAutoContinueRemainingMs(0);
+    }
   }, []);
 
   const [trading, setTrading] = useState<TradingData | null>(null);
@@ -545,8 +558,9 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
   const displayedPendingWindows = apiScanProgress?.pendingWindows ?? trading?.meta?.apiScan?.pendingWindows ?? 0;
   const displayedRequestsUsed = apiScanProgress?.requestsUsed ?? 0;
   const scanIsActive = loadingTrading || loadingContinueApi || Boolean(apiScanProgress?.inProgress);
-  const nextAutoContinueDelayMs = trading?.meta?.apiScan?.cooldownMs ?? (trading?.meta?.apiScan?.rateLimited ? 60_000 : 5_000);
+  const nextAutoContinueDelayMs = trading?.meta?.apiScan?.cooldownMs ?? (trading?.meta?.apiScan?.rateLimited ? 30_000 : 5_000);
   const autoScanWaitingForNextRun = autoContinueApi && canContinueApiScan && !autoScanComplete && !autoScanBlocked;
+  const analyzeTimerRunning = Boolean(analyzeStartedAt && !analyzeFinishedAt);
   const tabStates: Record<TabKey, { loading: boolean; loaded: boolean }> = {
     trading: { loading: loadingTrading || loadingContinueApi || autoScanWaitingForNextRun, loaded: Boolean(trading) && !autoScanWaitingForNextRun },
     hevm: { loading: loadingHevm, loaded: Boolean(hevm) },
@@ -576,6 +590,20 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
     }
   }, [address]);
 
+  const scheduleNextAutoContinue = useCallback((delayMs: number) => {
+    const safeDelayMs = Math.max(0, delayMs);
+    setNextAutoContinueAt(Date.now() + safeDelayMs);
+    setAutoContinueRemainingMs(safeDelayMs);
+    setAutoContinueKick((value) => value + 1);
+  }, []);
+
+  const finishAnalyzeTimer = useCallback((startedAtOverride?: number) => {
+    const finishedAt = Date.now();
+    const startedAt = startedAtOverride ?? analyzeStartedAt;
+    setAnalyzeFinishedAt(finishedAt);
+    setAnalyzeElapsedMs(startedAt ? finishedAt - startedAt : 0);
+  }, [analyzeStartedAt]);
+
   useEffect(() => {
     if (!apiScanStartedAt || !scanIsActive) return;
     const timer = window.setInterval(() => {
@@ -583,6 +611,28 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
     }, 1000);
     return () => window.clearInterval(timer);
   }, [apiScanStartedAt, scanIsActive]);
+
+  useEffect(() => {
+    if (!analyzeStartedAt || analyzeFinishedAt) return;
+    const updateElapsed = () => {
+      setAnalyzeElapsedMs(Date.now() - analyzeStartedAt);
+    };
+    updateElapsed();
+    const timer = window.setInterval(updateElapsed, 1000);
+    return () => window.clearInterval(timer);
+  }, [analyzeFinishedAt, analyzeStartedAt]);
+
+  useEffect(() => {
+    if (!nextAutoContinueAt || !autoContinueApi || autoScanComplete || autoScanBlocked || loadingContinueApi) {
+      return;
+    }
+    const updateRemaining = () => {
+      setAutoContinueRemainingMs(Math.max(0, nextAutoContinueAt - Date.now()));
+    };
+    updateRemaining();
+    const timer = window.setInterval(updateRemaining, 1000);
+    return () => window.clearInterval(timer);
+  }, [autoContinueApi, autoScanBlocked, autoScanComplete, loadingContinueApi, nextAutoContinueAt]);
 
   useEffect(() => {
     if (!scanIsActive) return;
@@ -615,12 +665,17 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
     setAutoScanCompleteState(false);
     setAutoScanBlockedState(false);
     setAutoContinueKick(0);
+    setNextAutoContinueAt(null);
+    setAutoContinueRemainingMs(0);
     setAutoContinueApi(enableAutoContinue);
     const nextScanId = createApiScanId();
     setActiveApiScanId(nextScanId);
     const startedAt = Date.now();
     setApiScanStartedAt(startedAt);
     setApiScanElapsedMs(0);
+    setAnalyzeStartedAt(startedAt);
+    setAnalyzeElapsedMs(0);
+    setAnalyzeFinishedAt(null);
 
     const appendError = (message: string) => {
       setError((current) => (current ? `${current} ${message}` : message));
@@ -630,6 +685,7 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
       address: address.trim(),
       scanId: nextScanId,
     });
+    let finishAfterInitialLoad = false;
 
     const safeCall = async (url: string) => {
       try {
@@ -653,11 +709,14 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
           const nextTrading = tradingRes.payload as TradingData;
           setTrading(nextTrading);
           if (enableAutoContinue && nextTrading.meta?.apiScan?.canContinue) {
-            const cooldownMs = nextTrading.meta.apiScan.cooldownMs ?? (nextTrading.meta.apiScan.rateLimited ? 60_000 : 5_000);
+            const cooldownMs = nextTrading.meta.apiScan.cooldownMs ?? (nextTrading.meta.apiScan.rateLimited ? 30_000 : 5_000);
             setApiScanMessage(`Auto continuing is enabled. Next continuation starts in ${formatDuration(cooldownMs)}.`);
-            setAutoContinueKick((value) => value + 1);
+            scheduleNextAutoContinue(cooldownMs);
+          } else {
+            finishAfterInitialLoad = true;
           }
         } else {
+          finishAfterInitialLoad = true;
           setAutoScanBlockedState(true);
           setApiScanMessage("Auto scan paused because Hyperliquid trading stats returned an error. You can retry manually with Continue API scan.");
           const message = (tradingRes.payload as { error?: string }).error ?? "Trading API failed.";
@@ -698,15 +757,12 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
       setLoadingApi(false);
       setApiScanElapsedMs(Date.now() - startedAt);
       void refreshApiScanProgress(nextScanId);
+      if (finishAfterInitialLoad) finishAnalyzeTimer(startedAt);
     }
   };
 
-  const onAnalyzeApi = async (event: FormEvent) => {
+  const onCompleteAnalyzeSubmit = async (event: FormEvent) => {
     event.preventDefault();
-    await runAnalyzeApi(false);
-  };
-
-  const onCompleteAnalyzeApi = async () => {
     await runAnalyzeApi(true);
   };
 
@@ -746,6 +802,7 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
           setAutoContinueApi(false);
           autoContinueRequestedRef.current = false;
           setAutoScanCompleteState(true);
+          finishAnalyzeTimer();
           setApiScanMessage("Auto scan complete. No remaining time windows to continue.");
           return;
         }
@@ -754,16 +811,18 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
             autoContinueSessionRetryCountRef.current += 1;
             if (autoContinueSessionRetryCountRef.current >= 20) {
               setAutoScanBlockedState(true);
+              finishAnalyzeTimer();
               setApiScanMessage(`${errorMessage} Auto scan paused after 20 session retries.`);
               return;
             }
             setApiScanMessage(
               `${errorMessage} Auto scan is waiting for the scan session and will retry (${autoContinueSessionRetryCountRef.current}/20).`
             );
-            setAutoContinueKick((value) => value + 1);
+            scheduleNextAutoContinue(nextAutoContinueDelayMs);
             return;
           }
           setAutoScanBlockedState(true);
+          finishAnalyzeTimer();
           setApiScanMessage(`${errorMessage} Auto scan paused to avoid restarting from zero.`);
           return;
         }
@@ -771,13 +830,16 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
           autoContinueRetryCountRef.current += 1;
           if (autoContinueRetryCountRef.current >= 3) {
             setAutoScanBlockedState(true);
+            finishAnalyzeTimer();
             setApiScanMessage(`${errorMessage} Auto scan paused after 3 temporary retries.`);
             return;
           }
           setApiScanMessage(`${errorMessage} Auto scan will retry in a few seconds (${autoContinueRetryCountRef.current}/3).`);
+          scheduleNextAutoContinue(nextAutoContinueDelayMs);
           return;
         }
         setAutoScanBlockedState(true);
+        finishAnalyzeTimer();
         setApiScanMessage(errorMessage);
         return;
       }
@@ -791,6 +853,7 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
           autoContinueRetryCountRef.current += 1;
           if (autoContinueRetryCountRef.current >= 3) {
             setAutoScanBlockedState(true);
+            finishAnalyzeTimer();
             setApiScanMessage(
               `Auto scan paused after 3 temporary retries because continuations kept returning fewer fills than the current dashboard. Current results were kept.`
             );
@@ -799,9 +862,11 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
           setApiScanMessage(
             `Temporary continuation returned fewer fills (${formatNum(nextTrading.totals.fills)}) than the current dashboard (${formatNum(previousFills)}). Current results were kept and auto scan will retry in a few seconds (${autoContinueRetryCountRef.current}/3).`
           );
+          scheduleNextAutoContinue(nextAutoContinueDelayMs);
           return;
         }
         setAutoScanBlockedState(true);
+        finishAnalyzeTimer();
         setApiScanMessage(
           `Auto scan paused because the continuation returned fewer fills (${formatNum(nextTrading.totals.fills)}) than the current dashboard (${formatNum(previousFills)}). Current results were kept.`
         );
@@ -812,8 +877,8 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
       autoContinueSessionRetryCountRef.current = 0;
       if (nextTrading.meta?.apiScan?.canContinue) {
         setAutoScanBlockedState(false);
-        setAutoContinueKick((value) => value + 1);
-        const cooldownMs = nextTrading.meta.apiScan.cooldownMs ?? (nextTrading.meta.apiScan.rateLimited ? 60_000 : 5_000);
+        const cooldownMs = nextTrading.meta.apiScan.cooldownMs ?? (nextTrading.meta.apiScan.rateLimited ? 30_000 : 5_000);
+        scheduleNextAutoContinue(cooldownMs);
         setApiScanMessage(
           `API scan continued: ${formatNum(nextTrading.totals.fills)} fills recovered (${formatNum(Math.max(0, nextTrading.totals.fills - previousFills))} new). ${nextTrading.meta.apiScan.pendingWindows} time windows remain. Next continuation starts in ${formatDuration(cooldownMs)}.`
         );
@@ -835,8 +900,10 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
         setApiScanMessage(
           `Auto scan complete. All available Hyperliquid API fills were recovered: ${formatNum(nextTrading.totals.fills)} fills total (${formatNum(Math.max(0, nextTrading.totals.fills - previousFills))} new in the last scan).`
         );
+        finishAnalyzeTimer();
       } else {
         setAutoScanBlockedState(true);
+        finishAnalyzeTimer();
         setApiScanMessage(
           `Auto scan paused: the API scan is partial but no safe continuation window is available. Current results were kept: ${formatNum(nextTrading.totals.fills)} fills.`
         );
@@ -846,11 +913,13 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
         autoContinueRetryCountRef.current += 1;
         if (autoContinueRetryCountRef.current >= 3) {
           setAutoScanBlockedState(true);
+          finishAnalyzeTimer();
           setApiScanMessage("Continue API scan failed. Auto scan paused after 3 temporary retries.");
         } else {
           setApiScanMessage(
             `Continue API scan failed. Current dashboard data is still displayed and auto scan will retry in a few seconds (${autoContinueRetryCountRef.current}/3).`
           );
+          scheduleNextAutoContinue(nextAutoContinueDelayMs);
         }
       } else {
         setApiScanMessage("Continue API scan failed. Current dashboard data is still displayed.");
@@ -864,7 +933,10 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
   }, [
     address,
     apiScanProgress?.pendingWindowsDetail,
+    finishAnalyzeTimer,
+    nextAutoContinueDelayMs,
     refreshApiScanProgress,
+    scheduleNextAutoContinue,
     setAutoScanBlockedState,
     setAutoScanCompleteState,
     trading,
@@ -881,10 +953,11 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
     ) {
       return;
     }
+    const delayMs = nextAutoContinueAt ? Math.max(0, nextAutoContinueAt - Date.now()) : nextAutoContinueDelayMs;
     const timer = window.setTimeout(() => {
       if (!autoContinueRequestedRef.current || autoContinueInFlightRef.current) return;
       void onContinueApiScan({ automatic: true });
-    }, nextAutoContinueDelayMs);
+    }, delayMs);
     return () => window.clearTimeout(timer);
   }, [
     autoContinueApi,
@@ -892,6 +965,7 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
     autoScanBlocked,
     autoScanComplete,
     canContinueApiScan,
+    nextAutoContinueAt,
     nextAutoContinueDelayMs,
     onContinueApiScan,
   ]);
@@ -916,7 +990,7 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
       </header>
 
       <form
-        onSubmit={onAnalyzeApi}
+        onSubmit={onCompleteAnalyzeSubmit}
         className="grid gap-3 rounded-3xl border border-white/70 bg-white/80 p-5 shadow-sm lg:grid-cols-[3fr_1fr]"
       >
         <input
@@ -927,21 +1001,26 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
           required
         />
         <div className="flex flex-col gap-1">
-          <button
-            type="submit"
-            disabled={isLoading}
-            className="rounded-xl bg-slate-900 px-4 py-2 font-medium text-white transition hover:bg-slate-700 disabled:opacity-60"
-          >
-            {loadingApi && !autoContinueApi ? "Loading API..." : "Quick Analyze via API"}
-          </button>
-          <button
-            type="button"
-            disabled={isLoading || !address.trim()}
-            onClick={onCompleteAnalyzeApi}
-            className="rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-2 font-medium text-emerald-800 transition hover:bg-emerald-100 disabled:opacity-60"
-          >
-            {loadingApi && autoContinueApi ? "Starting complete scan..." : "Complete Analyze via API"}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="submit"
+              disabled={isLoading || !address.trim()}
+              className="rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-2 font-medium text-emerald-800 transition hover:bg-emerald-100 disabled:opacity-60"
+            >
+              {loadingApi && autoContinueApi ? "Starting complete scan..." : "Complete Analyze via API"}
+            </button>
+            {analyzeStartedAt ? (
+              <span
+                className={`rounded-xl border px-3 py-2 text-xs font-semibold ${
+                  analyzeTimerRunning
+                    ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                    : "border-slate-200 bg-slate-50 text-slate-600"
+                }`}
+              >
+                Analyze time: {formatDuration(analyzeElapsedMs)}
+              </span>
+            ) : null}
+          </div>
           {sharePath ? (
             <Link href={sharePath} className="text-[11px] font-medium text-sky-700 underline underline-offset-2 hover:text-sky-900">
               Shareable link
@@ -1014,7 +1093,8 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
           ) : null}
           {autoContinueApi && canContinueApiScan && !loadingContinueApi ? (
             <p className="mt-2 text-emerald-700">
-              Auto continuing is enabled. Next continuation starts in {formatDuration(nextAutoContinueDelayMs)}.
+              Auto continuing is enabled. Next continuation starts in{" "}
+              {formatDuration(autoContinueRemainingMs > 0 ? autoContinueRemainingMs : nextAutoContinueDelayMs)}.
             </p>
           ) : null}
         </section>

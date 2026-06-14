@@ -124,11 +124,12 @@ type TradingScanCache = {
   inProgress: boolean;
   requestsUsed: number;
   updatedAt: number;
+  statelessBaseMissing?: boolean;
 };
 
 const TRADING_SCAN_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const TRADING_FILL_SCAN_MAX_REQUESTS = 50;
-const TRADING_FILL_SCAN_COOLDOWN_MS = 60_000;
+const TRADING_FILL_SCAN_COOLDOWN_MS = 30_000;
 const tradingScanCache = new Map<string, TradingScanCache>();
 const META_CACHE_TTL_MS = 30 * 60 * 1000;
 
@@ -1187,6 +1188,7 @@ export const fetchTradingStatsFromApi = async (
     throw new Error("API scan is already complete. No remaining time windows to continue.");
   }
   const shouldContinueScan = Boolean(options.continueScan && ((cachedScan && cachedScan.pendingWindows.length > 0) || usingStatelessContinuation));
+  const statelessBaseMissing = Boolean(usingStatelessContinuation || cachedScan?.statelessBaseMissing);
   const progressBaseRows = shouldContinueScan && cachedScan ? cachedScan.rows : [];
   const scanWindows = shouldContinueScan && cachedScan ? cachedScan.pendingWindows : usingStatelessContinuation ? fallbackWindows : [{ startTime, endTime }];
   tradingScanCache.set(cacheKey, {
@@ -1197,6 +1199,7 @@ export const fetchTradingStatsFromApi = async (
     inProgress: true,
     requestsUsed: 0,
     updatedAt: Date.now(),
+    statelessBaseMissing,
   });
   const warnings: string[] = [];
 
@@ -1219,6 +1222,7 @@ export const fetchTradingStatsFromApi = async (
         inProgress: true,
         requestsUsed: progress.requestsUsed,
         updatedAt: Date.now(),
+        statelessBaseMissing,
       });
     },
   });
@@ -1235,18 +1239,20 @@ export const fetchTradingStatsFromApi = async (
     warnings.push("Could not load perp metadata because Hyperliquid rate-limited the metadata request. Perps classification may be partial for this run.");
   }
 
-  let fills = shouldContinueScan && cachedScan ? mergeFills(cachedScan.rows, rangeResult.rows) : mergeFills([], rangeResult.rows);
+  const cachedPlusNewFills = shouldContinueScan && cachedScan ? mergeFills(cachedScan.rows, rangeResult.rows) : mergeFills([], rangeResult.rows);
+  let fills = statelessBaseMissing ? mergeFills([], rangeResult.rows) : cachedPlusNewFills;
   const pendingWindows = rangeResult.pendingWindows;
   const scanComplete = pendingWindows.length === 0 && !rangeResult.truncated;
   const shouldCooldownBeforeContinue = pendingWindows.length > 0 && (rangeResult.rateLimited || rangeResult.requestsUsed >= TRADING_FILL_SCAN_MAX_REQUESTS);
   tradingScanCache.set(cacheKey, {
-    rows: fills,
+    rows: cachedPlusNewFills,
     pendingWindows,
     complete: scanComplete,
     rateLimited: rangeResult.rateLimited,
     inProgress: false,
     requestsUsed: rangeResult.requestsUsed,
     updatedAt: Date.now(),
+    statelessBaseMissing,
   });
   let usedFallback = false;
   let outcomeMeta: OutcomeMetaResponse | null = null;
@@ -1261,7 +1267,7 @@ export const fetchTradingStatsFromApi = async (
     );
   }
 
-  if (fills.length === 0) {
+  if (fills.length === 0 && !shouldContinueScan) {
     const latest = await fetchHyperliquidInfo<unknown>({
       type: "userFills",
       user: address,
@@ -1466,9 +1472,9 @@ export const fetchTradingStatsFromApi = async (
         canContinue: pendingWindows.length > 0,
         pendingWindows: pendingWindows.length,
         pendingWindowsDetail: pendingWindows,
-        cachedFills: fills.length,
+        cachedFills: statelessBaseMissing ? cachedPlusNewFills.length : fills.length,
         rateLimited: rangeResult.rateLimited,
-        statelessDelta: usingStatelessContinuation,
+        statelessDelta: statelessBaseMissing,
         cooldownMs: shouldCooldownBeforeContinue ? TRADING_FILL_SCAN_COOLDOWN_MS : undefined,
       },
     },
