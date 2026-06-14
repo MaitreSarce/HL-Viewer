@@ -1,8 +1,15 @@
 import { normalizeAddress, readStringKeys, toFiniteNumber } from "@/lib/dashboard/shared";
 
 const HYPERLIQUID_INFO_URL = "https://api.hyperliquid.xyz/info";
+const DEFAULT_INFO_REQUEST_SPACING_MS = 220;
+const DEFAULT_INFO_REQUEST_JITTER_MS = 80;
 
 type JsonBody = Record<string, unknown>;
+type HyperliquidInfoLimiterState = {
+  chain: Promise<void>;
+  nextAvailableAt: number;
+  cooldownUntil: number;
+};
 
 export type HyperliquidFill = {
   coin?: string;
@@ -109,10 +116,67 @@ export class RemoteApiError extends Error {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+const limiterGlobalKey = "__hlViewerHyperliquidInfoLimiter";
+
+const getLimiterState = (): HyperliquidInfoLimiterState => {
+  const globalStore = globalThis as typeof globalThis & { [limiterGlobalKey]?: HyperliquidInfoLimiterState };
+  if (!globalStore[limiterGlobalKey]) {
+    globalStore[limiterGlobalKey] = {
+      chain: Promise.resolve(),
+      nextAvailableAt: 0,
+      cooldownUntil: 0,
+    };
+  }
+  return globalStore[limiterGlobalKey];
+};
+
+const getInfoRequestSpacingMs = () => {
+  const configured = Number(process.env.HL_INFO_REQUEST_SPACING_MS ?? "");
+  if (Number.isFinite(configured) && configured >= 0) return Math.floor(configured);
+  return DEFAULT_INFO_REQUEST_SPACING_MS;
+};
+
+const getInfoRequestJitterMs = () => {
+  const configured = Number(process.env.HL_INFO_REQUEST_JITTER_MS ?? "");
+  if (Number.isFinite(configured) && configured >= 0) return Math.floor(configured);
+  return DEFAULT_INFO_REQUEST_JITTER_MS;
+};
+
+const waitForHyperliquidInfoSlot = async () => {
+  const state = getLimiterState();
+  const spacingMs = getInfoRequestSpacingMs();
+  const jitterMs = getInfoRequestJitterMs();
+  const jitter = jitterMs > 0 ? Math.floor(Math.random() * jitterMs) : 0;
+
+  const previous = state.chain;
+  let release!: () => void;
+  state.chain = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+
+  await previous.catch(() => undefined);
+
+  try {
+    const now = Date.now();
+    const targetTime = Math.max(state.nextAvailableAt, state.cooldownUntil, now);
+    const delayMs = Math.max(0, targetTime - now);
+    if (delayMs > 0) await sleep(delayMs);
+    state.nextAvailableAt = Date.now() + spacingMs + jitter;
+  } finally {
+    release();
+  }
+};
+
+const applySharedHyperliquidCooldown = (delayMs: number) => {
+  const state = getLimiterState();
+  state.cooldownUntil = Math.max(state.cooldownUntil, Date.now() + Math.max(0, delayMs));
+};
+
 export const fetchHyperliquidInfo = async <T>(body: JsonBody): Promise<T> => {
   const retryDelaysMs = [700, 1_500, 3_000, 6_000];
 
   for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
+    await waitForHyperliquidInfoSlot();
     const response = await fetch(HYPERLIQUID_INFO_URL, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -135,6 +199,7 @@ export const fetchHyperliquidInfo = async <T>(body: JsonBody): Promise<T> => {
     if (retryable && attempt < retryDelaysMs.length) {
       const retryAfter = Number(response.headers.get("retry-after"));
       const delayMs = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : retryDelaysMs[attempt];
+      if (response.status === 429) applySharedHyperliquidCooldown(delayMs);
       await sleep(delayMs);
       continue;
     }

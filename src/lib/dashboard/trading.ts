@@ -13,7 +13,6 @@ import {
 } from "@/lib/dashboard/hyperliquid";
 import { readStringKeys, toFiniteNumber } from "@/lib/dashboard/shared";
 import { computeTwabSeriesUsdFromValuePoints, computeTwabUsdFromValuePoints } from "@/lib/dashboard/twab";
-import type { TradingApiLoadStatus } from "@/lib/dashboard/tradingQueue";
 
 export type TradingBucket = {
   volume: number;
@@ -75,8 +74,8 @@ export type TradingApiResult = TradingSummary & {
       cachedFills: number;
       rateLimited: boolean;
       statelessDelta?: boolean;
+      cooldownMs?: number;
     };
-    apiLoad?: TradingApiLoadStatus;
   };
 };
 
@@ -128,6 +127,8 @@ type TradingScanCache = {
 };
 
 const TRADING_SCAN_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const TRADING_FILL_SCAN_MAX_REQUESTS = 50;
+const TRADING_FILL_SCAN_COOLDOWN_MS = 60_000;
 const tradingScanCache = new Map<string, TradingScanCache>();
 const META_CACHE_TTL_MS = 30 * 60 * 1000;
 
@@ -1206,7 +1207,7 @@ export const fetchTradingStatsFromApi = async (
     endTime,
     pageLimit: 2000,
     minWindowMs: 1,
-    maxRequests: 260,
+    maxRequests: TRADING_FILL_SCAN_MAX_REQUESTS,
     initialWindows: shouldContinueScan ? scanWindows : undefined,
     onProgress: (progress) => {
       const rows = progressBaseRows.length > 0 ? mergeFills(progressBaseRows, progress.rows) : mergeFills([], progress.rows);
@@ -1237,6 +1238,7 @@ export const fetchTradingStatsFromApi = async (
   let fills = shouldContinueScan && cachedScan ? mergeFills(cachedScan.rows, rangeResult.rows) : mergeFills([], rangeResult.rows);
   const pendingWindows = rangeResult.pendingWindows;
   const scanComplete = pendingWindows.length === 0 && !rangeResult.truncated;
+  const shouldCooldownBeforeContinue = pendingWindows.length > 0 && (rangeResult.rateLimited || rangeResult.requestsUsed >= TRADING_FILL_SCAN_MAX_REQUESTS);
   tradingScanCache.set(cacheKey, {
     rows: fills,
     pendingWindows,
@@ -1283,6 +1285,9 @@ export const fetchTradingStatsFromApi = async (
     warnings.push(
       `API deep scan can continue: ${pendingWindows.length} time windows remain. Use Continue API scan to recover more historical fills without restarting from zero.`
     );
+  }
+  if (shouldCooldownBeforeContinue) {
+    warnings.push("The fill scan paused before the next continuation to avoid Hyperliquid rate limits. Auto continuing will resume after a cooldown.");
   }
   if (shouldContinueScan) {
     warnings.push(
@@ -1464,6 +1469,7 @@ export const fetchTradingStatsFromApi = async (
         cachedFills: fills.length,
         rateLimited: rangeResult.rateLimited,
         statelessDelta: usingStatelessContinuation,
+        cooldownMs: shouldCooldownBeforeContinue ? TRADING_FILL_SCAN_COOLDOWN_MS : undefined,
       },
     },
     ...summary,

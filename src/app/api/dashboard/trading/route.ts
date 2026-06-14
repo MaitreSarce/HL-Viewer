@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
 import { fetchTradingStatsFromApi } from "@/lib/dashboard/trading";
-import { getTradingApiLoadStatus, runWithTradingApiQueue } from "@/lib/dashboard/tradingQueue";
 import { isEvmAddress, normalizeAddress } from "@/lib/dashboard/shared";
 
 export async function GET(request: NextRequest) {
@@ -15,8 +14,7 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    const result = await runWithTradingApiQueue(address, () => fetchTradingStatsFromApi(address, { continueScan, scanId }));
-    result.meta.apiLoad = await getTradingApiLoadStatus();
+    const result = await fetchTradingStatsFromApi(address, { continueScan, scanId });
     return NextResponse.json(result, { status: 200 });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unable to load trading stats.";
@@ -36,10 +34,7 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const result = await runWithTradingApiQueue(address, () =>
-      fetchTradingStatsFromApi(address, { continueScan, scanId, fallbackWindows })
-    );
-    result.meta.apiLoad = await getTradingApiLoadStatus();
+    const result = await fetchTradingStatsFromApi(address, { continueScan, scanId, fallbackWindows });
     return NextResponse.json(result, { status: 200 });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unable to load trading stats.";

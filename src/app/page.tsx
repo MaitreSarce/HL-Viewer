@@ -39,8 +39,8 @@ type TradingData = {
       cachedFills: number;
       rateLimited: boolean;
       statelessDelta?: boolean;
+      cooldownMs?: number;
     };
-    apiLoad?: TradingApiLoadStatus;
   };
   charts: {
     outcomes: Record<"day" | "week" | "month" | "year", Array<{ period: string; volume: number; pnl: number }>>;
@@ -96,15 +96,6 @@ type UnitBridgeData = {
 
 type TabKey = "trading" | "hevm" | "unit";
 type HistogramGranularity = "day" | "week" | "month" | "year";
-type TradingApiLoadStatus = {
-  activeScans: number;
-  queuedScans: number;
-  maxConcurrentScans: number;
-  recentRequestsLastMinute: number;
-  oldestQueuedMs: number;
-  status: "low" | "busy" | "queueing";
-  mode: "distributed" | "local";
-};
 type ApiScanProgress = {
   exists: boolean;
   fills: number;
@@ -146,63 +137,9 @@ const formatDuration = (ms: number) => {
   return `${minutes}:${seconds.toString().padStart(2, "0")}`;
 };
 
-const apiLoadLabel = (status?: TradingApiLoadStatus | null) => {
-  if (!status) return "Checking";
-  if (status.status === "queueing") return "Queueing";
-  if (status.status === "busy") return "Busy";
-  return "Low";
-};
-
 const createApiScanId = () => {
   if (typeof crypto !== "undefined" && "randomUUID" in crypto) return crypto.randomUUID();
   return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-};
-
-const sleepMs = (ms: number) => new Promise((resolve) => window.setTimeout(resolve, ms));
-const TRADING_SCAN_LOCK_KEY = "hl-viewer:trading-scan-lock";
-const TRADING_SCAN_LOCK_TTL_MS = 5 * 60 * 1000;
-
-type BrowserScanLock = {
-  owner: string;
-  expiresAt: number;
-};
-
-const readBrowserScanLock = (): BrowserScanLock | null => {
-  if (typeof window === "undefined") return null;
-  try {
-    const raw = window.localStorage.getItem(TRADING_SCAN_LOCK_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<BrowserScanLock>;
-    if (typeof parsed.owner !== "string" || typeof parsed.expiresAt !== "number") return null;
-    return { owner: parsed.owner, expiresAt: parsed.expiresAt };
-  } catch {
-    return null;
-  }
-};
-
-const acquireBrowserTradingScanLock = async (owner: string, onWait?: () => void) => {
-  if (typeof window === "undefined") return () => undefined;
-  let waitingNotified = false;
-
-  while (true) {
-    const now = Date.now();
-    const current = readBrowserScanLock();
-    if (!current || current.expiresAt <= now || current.owner === owner) {
-      const nextLock = { owner, expiresAt: now + TRADING_SCAN_LOCK_TTL_MS };
-      window.localStorage.setItem(TRADING_SCAN_LOCK_KEY, JSON.stringify(nextLock));
-      const verified = readBrowserScanLock();
-      if (verified?.owner === owner) {
-        return () => {
-          const latest = readBrowserScanLock();
-          if (latest?.owner === owner) window.localStorage.removeItem(TRADING_SCAN_LOCK_KEY);
-        };
-      }
-    } else if (!waitingNotified) {
-      waitingNotified = true;
-      onWait?.();
-    }
-    await sleepMs(1_250 + Math.floor(Math.random() * 500));
-  }
 };
 
 const formatTwabWithAge = (twab: number | null, ageDays: number | null, unit: "usd" | "raw") => {
@@ -555,7 +492,6 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
   const [apiScanMessage, setApiScanMessage] = useState("");
   const [error, setError] = useState("");
   const [apiScanProgress, setApiScanProgress] = useState<ApiScanProgress | null>(null);
-  const [apiLoad, setApiLoad] = useState<TradingApiLoadStatus | null>(null);
   const [apiScanStartedAt, setApiScanStartedAt] = useState<number | null>(null);
   const [apiScanElapsedMs, setApiScanElapsedMs] = useState(0);
   const [autoContinueApi, setAutoContinueApi] = useState(false);
@@ -569,7 +505,6 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
   const autoContinueInFlightRef = useRef(false);
   const autoContinueRetryCountRef = useRef(0);
   const autoContinueSessionRetryCountRef = useRef(0);
-  const browserTradingLockOwnerRef = useRef(createApiScanId());
 
   const setActiveApiScanId = useCallback((nextScanId: string) => {
     apiScanIdRef.current = nextScanId;
@@ -610,6 +545,7 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
   const displayedPendingWindows = apiScanProgress?.pendingWindows ?? trading?.meta?.apiScan?.pendingWindows ?? 0;
   const displayedRequestsUsed = apiScanProgress?.requestsUsed ?? 0;
   const scanIsActive = loadingTrading || loadingContinueApi || Boolean(apiScanProgress?.inProgress);
+  const nextAutoContinueDelayMs = trading?.meta?.apiScan?.cooldownMs ?? (trading?.meta?.apiScan?.rateLimited ? 60_000 : 5_000);
   const autoScanWaitingForNextRun = autoContinueApi && canContinueApiScan && !autoScanComplete && !autoScanBlocked;
   const tabStates: Record<TabKey, { loading: boolean; loaded: boolean }> = {
     trading: { loading: loadingTrading || loadingContinueApi || autoScanWaitingForNextRun, loaded: Boolean(trading) && !autoScanWaitingForNextRun },
@@ -639,36 +575,6 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
       // Progress polling is best-effort; the main request still owns the final result.
     }
   }, [address]);
-
-  const refreshApiLoad = useCallback(async () => {
-    try {
-      const response = await fetch("/api/dashboard/trading/load", {
-        cache: "no-store",
-        headers: {
-          "Cache-Control": "no-cache",
-          Pragma: "no-cache",
-        },
-      });
-      if (!response.ok) return;
-      const payload = (await response.json()) as TradingApiLoadStatus;
-      setApiLoad(payload);
-    } catch {
-      // The load indicator is informational only.
-    }
-  }, []);
-
-  useEffect(() => {
-    const immediate = window.setTimeout(() => {
-      void refreshApiLoad();
-    }, 0);
-    const timer = window.setInterval(() => {
-      void refreshApiLoad();
-    }, scanIsActive ? 1_500 : 5_000);
-    return () => {
-      window.clearTimeout(immediate);
-      window.clearInterval(timer);
-    };
-  }, [refreshApiLoad, scanIsActive]);
 
   useEffect(() => {
     if (!apiScanStartedAt || !scanIsActive) return;
@@ -725,14 +631,8 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
       scanId: nextScanId,
     });
 
-    const safeCall = async (url: string, options?: { tradingLock?: boolean }) => {
-      let releaseTradingLock: () => void = () => undefined;
+    const safeCall = async (url: string) => {
       try {
-        if (options?.tradingLock) {
-          releaseTradingLock = await acquireBrowserTradingScanLock(browserTradingLockOwnerRef.current, () => {
-            setApiScanMessage("Another HL-Viewer tab is scanning Hyperliquid trading data. This tab is waiting its turn...");
-          });
-        }
         const response = await fetch(url, {
           cache: "no-store",
           headers: {
@@ -744,19 +644,17 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
         return { ok: response.ok, payload };
       } catch (e) {
         return { ok: false, payload: { error: e instanceof Error ? e.message : "Network error." } };
-      } finally {
-        releaseTradingLock();
       }
     };
 
-    const tradingTask = safeCall(`/api/dashboard/trading?${params.toString()}`, { tradingLock: true })
+    const tradingTask = safeCall(`/api/dashboard/trading?${params.toString()}`)
       .then((tradingRes) => {
         if (tradingRes.ok) {
           const nextTrading = tradingRes.payload as TradingData;
           setTrading(nextTrading);
-          if (nextTrading.meta?.apiLoad) setApiLoad(nextTrading.meta.apiLoad);
           if (enableAutoContinue && nextTrading.meta?.apiScan?.canContinue) {
-            setApiScanMessage("Auto continuing is enabled. Next continuation starts in a few seconds.");
+            const cooldownMs = nextTrading.meta.apiScan.cooldownMs ?? (nextTrading.meta.apiScan.rateLimited ? 60_000 : 5_000);
+            setApiScanMessage(`Auto continuing is enabled. Next continuation starts in ${formatDuration(cooldownMs)}.`);
             setAutoContinueKick((value) => value + 1);
           }
         } else {
@@ -824,12 +722,8 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
     const currentScanId = apiScanIdRef.current;
     setApiScanStartedAt(startedAt);
     setApiScanElapsedMs(0);
-    let releaseTradingLock: () => void = () => undefined;
 
     try {
-      releaseTradingLock = await acquireBrowserTradingScanLock(browserTradingLockOwnerRef.current, () => {
-        setApiScanMessage("Another HL-Viewer tab is scanning Hyperliquid trading data. Auto scan is waiting its turn...");
-      });
       const response = await fetch("/api/dashboard/trading", {
         method: "POST",
         cache: "no-store",
@@ -914,14 +808,14 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
         return;
       }
       setTrading(nextTrading);
-      if (nextTrading.meta?.apiLoad) setApiLoad(nextTrading.meta.apiLoad);
       autoContinueRetryCountRef.current = 0;
       autoContinueSessionRetryCountRef.current = 0;
       if (nextTrading.meta?.apiScan?.canContinue) {
         setAutoScanBlockedState(false);
         setAutoContinueKick((value) => value + 1);
+        const cooldownMs = nextTrading.meta.apiScan.cooldownMs ?? (nextTrading.meta.apiScan.rateLimited ? 60_000 : 5_000);
         setApiScanMessage(
-          `API scan continued: ${formatNum(nextTrading.totals.fills)} fills recovered (${formatNum(Math.max(0, nextTrading.totals.fills - previousFills))} new). ${nextTrading.meta.apiScan.pendingWindows} time windows remain.`
+          `API scan continued: ${formatNum(nextTrading.totals.fills)} fills recovered (${formatNum(Math.max(0, nextTrading.totals.fills - previousFills))} new). ${nextTrading.meta.apiScan.pendingWindows} time windows remain. Next continuation starts in ${formatDuration(cooldownMs)}.`
         );
       } else if (nextTrading.meta?.apiScan?.complete) {
         setAutoContinueApi(false);
@@ -962,7 +856,6 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
         setApiScanMessage("Continue API scan failed. Current dashboard data is still displayed.");
       }
     } finally {
-      releaseTradingLock();
       autoContinueInFlightRef.current = false;
       setLoadingContinueApi(false);
       setApiScanElapsedMs(Date.now() - startedAt);
@@ -991,9 +884,17 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
     const timer = window.setTimeout(() => {
       if (!autoContinueRequestedRef.current || autoContinueInFlightRef.current) return;
       void onContinueApiScan({ automatic: true });
-    }, 5_000);
+    }, nextAutoContinueDelayMs);
     return () => window.clearTimeout(timer);
-  }, [autoContinueApi, autoContinueKick, autoScanBlocked, autoScanComplete, canContinueApiScan, onContinueApiScan]);
+  }, [
+    autoContinueApi,
+    autoContinueKick,
+    autoScanBlocked,
+    autoScanComplete,
+    canContinueApiScan,
+    nextAutoContinueDelayMs,
+    onContinueApiScan,
+  ]);
 
   const isLoading = loadingApi || loadingContinueApi;
 
@@ -1048,37 +949,6 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
           ) : null}
         </div>
       </form>
-
-      <section className="rounded-2xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-600 shadow-sm">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <span
-              className={`h-3 w-3 rounded-full ${
-                apiLoad?.status === "queueing"
-                  ? "animate-pulse bg-amber-500"
-                  : apiLoad?.status === "busy"
-                    ? "animate-pulse bg-sky-500"
-                    : apiLoad?.status === "low"
-                      ? "bg-emerald-500"
-                      : "bg-slate-300"
-              }`}
-            />
-            <div>
-              <p className="text-sm font-semibold text-slate-800">Hyperliquid API load: {apiLoadLabel(apiLoad)}</p>
-              <p className="text-slate-500">
-                {apiLoad
-                  ? `${apiLoad.activeScans}/${apiLoad.maxConcurrentScans} Trading scan active - ${apiLoad.queuedScans} waiting - ${apiLoad.recentRequestsLastMinute} started in the last minute`
-                  : "Checking current queue state..."}
-                {apiLoad?.oldestQueuedMs ? ` - oldest wait ${formatDuration(apiLoad.oldestQueuedMs)}` : ""}
-                {apiLoad ? ` - ${apiLoad.mode === "distributed" ? "global queue" : "local queue"}` : ""}
-              </p>
-            </div>
-          </div>
-          <p className="max-w-xl text-slate-500">
-            Complete scans are queued server-side so large wallets do not overload Hyperliquid API at the same time.
-          </p>
-        </div>
-      </section>
 
       {(trading || scanIsActive || apiScanMessage) ? (
         <section className="rounded-2xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-600 shadow-sm">
@@ -1143,7 +1013,9 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
             </div>
           ) : null}
           {autoContinueApi && canContinueApiScan && !loadingContinueApi ? (
-            <p className="mt-2 text-emerald-700">Auto continuing is enabled. Next continuation starts in a few seconds.</p>
+            <p className="mt-2 text-emerald-700">
+              Auto continuing is enabled. Next continuation starts in {formatDuration(nextAutoContinueDelayMs)}.
+            </p>
           ) : null}
         </section>
       ) : null}
