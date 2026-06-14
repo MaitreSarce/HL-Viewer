@@ -317,7 +317,7 @@ export const fetchTimeRangeWithSplit = async <T extends TimeScopedRow>(
         continue;
       }
 
-      queue.push({ startTime: mid + 1, endTime: current.endTime });
+      queue.push({ startTime: mid, endTime: current.endTime });
       queue.push({ startTime: current.startTime, endTime: mid });
       continue;
     }
