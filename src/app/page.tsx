@@ -137,6 +137,19 @@ const formatDuration = (ms: number) => {
   const seconds = totalSeconds % 60;
   return `${minutes}:${seconds.toString().padStart(2, "0")}`;
 };
+const retryCompleteAnalyzeText = "Please relaunch Complete Analyze via API.";
+
+const renderErrorMessage = (message: string) => {
+  if (!message.includes(retryCompleteAnalyzeText)) return message;
+  const parts = message.split(retryCompleteAnalyzeText);
+  return (
+    <>
+      {parts[0]}
+      <strong>{retryCompleteAnalyzeText}</strong>
+      {parts.slice(1).join(retryCompleteAnalyzeText)}
+    </>
+  );
+};
 
 const createApiScanId = () => {
   if (typeof crypto !== "undefined" && "randomUUID" in crypto) return crypto.randomUUID();
@@ -732,7 +745,9 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
           setAutoScanBlockedState(true);
           setApiScanMessage("Auto scan paused because Hyperliquid trading stats returned an error. You can retry manually with Continue API scan.");
           const message = (tradingRes.payload as { error?: string }).error ?? "Trading API failed.";
-          appendError(`Hyperliquid trading stats failed: ${message}. HEVM and Unit Bridge sections may still be available.`);
+          appendError(
+            `Hyperliquid trading stats failed: ${message}. ${retryCompleteAnalyzeText} HEVM and Unit Bridge sections may still be available.`
+          );
         }
       })
       .finally(() => {
@@ -1024,6 +1039,9 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
             >
               {loadingApi && autoContinueApi ? "Starting complete scan..." : "Complete Analyze via API"}
             </button>
+            <span className="rounded-xl border border-sky-100 bg-sky-50 px-3 py-2 text-xs font-semibold text-sky-800">
+              Around 5 min for 50k fills
+            </span>
             {analyzeStartedAt ? (
               <span
                 className={`rounded-xl border px-3 py-2 text-xs font-semibold ${
@@ -1115,8 +1133,8 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
         </section>
       ) : null}
 
-      <section className="rounded-2xl border border-white/60 bg-white/50 px-4 py-3 text-xs text-slate-500">
-        <p>Thank you for your support.</p>
+      <section className="rounded-2xl border border-white/60 bg-white/60 px-5 py-4 text-sm text-slate-600 shadow-sm">
+        <p className="font-semibold text-slate-700">Thank you for your support.</p>
         <p>
           HL ref link :{" "}
           <a
@@ -1170,7 +1188,7 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
         ))}
       </nav>
 
-      {error ? <p className="rounded-xl bg-red-50 px-4 py-3 text-red-700">{error}</p> : null}
+      {error ? <p className="rounded-xl bg-red-50 px-4 py-3 text-red-700">{renderErrorMessage(error)}</p> : null}
       <div className="flex items-center gap-2">
         {([
           { id: "day", label: "Day" },
