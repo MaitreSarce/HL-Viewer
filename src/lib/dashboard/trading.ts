@@ -75,6 +75,7 @@ export type TradingApiResult = TradingSummary & {
       rateLimited: boolean;
       statelessDelta?: boolean;
       cooldownMs?: number;
+      countedFillIds?: string[];
     };
   };
 };
@@ -202,6 +203,13 @@ const mergeFills = (existing: HyperliquidFill[], incoming: HyperliquidFill[]) =>
   }
 
   return [...deduped.values()].sort((a, b) => getFillTime(a) - getFillTime(b));
+};
+
+const fillUniqueId = (fill: HyperliquidFill) => {
+  if (fill.tid !== undefined && fill.tid !== null) return `tid:${String(fill.tid)}`;
+  const time = String(fill.time ?? fill.timestamp ?? "");
+  const hash = typeof fill.hash === "string" ? fill.hash : "";
+  return `${hash}:${time}:${String(fill.coin ?? "")}:${String(fill.dir ?? fill.side ?? "")}:${String(fill.sz ?? "")}:${String(fill.px ?? "")}`;
 };
 
 const tradingScanCacheKey = (address: string, scanId = "default") => `${address.toLowerCase()}:${scanId || "default"}`;
@@ -1170,7 +1178,7 @@ export const summarizeTradingFills = (
 
 export const fetchTradingStatsFromApi = async (
   address: string,
-  options: { continueScan?: boolean; scanId?: string; fallbackWindows?: TimeWindow[] } = {}
+  options: { continueScan?: boolean; scanId?: string; fallbackWindows?: TimeWindow[]; seenFillIds?: string[] } = {}
 ): Promise<TradingApiResult> => {
   const endTime = Date.now();
   const startTime = 0;
@@ -1202,6 +1210,8 @@ export const fetchTradingStatsFromApi = async (
     statelessBaseMissing,
   });
   const warnings: string[] = [];
+  const seenFillIds = new Set((options.seenFillIds ?? []).filter((id) => typeof id === "string" && id.trim()));
+  const responseIsDelta = statelessBaseMissing || seenFillIds.size > 0;
 
   const rangeResult = await fetchTimeRangeWithSplit<HyperliquidFill>({
     type: "userFillsByTime",
@@ -1240,7 +1250,15 @@ export const fetchTradingStatsFromApi = async (
   }
 
   const cachedPlusNewFills = shouldContinueScan && cachedScan ? mergeFills(cachedScan.rows, rangeResult.rows) : mergeFills([], rangeResult.rows);
-  let fills = statelessBaseMissing ? mergeFills([], rangeResult.rows) : cachedPlusNewFills;
+  let fills = responseIsDelta ? mergeFills([], rangeResult.rows) : cachedPlusNewFills;
+  if (seenFillIds.size > 0) {
+    const beforeFilter = fills.length;
+    fills = fills.filter((fill) => !seenFillIds.has(fillUniqueId(fill)));
+    const removed = beforeFilter - fills.length;
+    if (removed > 0) {
+      warnings.push(`Removed ${removed} already-counted fills from this continuation before computing stats.`);
+    }
+  }
   const pendingWindows = rangeResult.pendingWindows;
   const scanComplete = pendingWindows.length === 0 && !rangeResult.truncated;
   const shouldCooldownBeforeContinue = pendingWindows.length > 0 && (rangeResult.rateLimited || rangeResult.requestsUsed >= TRADING_FILL_SCAN_MAX_REQUESTS);
@@ -1474,8 +1492,9 @@ export const fetchTradingStatsFromApi = async (
         pendingWindowsDetail: pendingWindows,
         cachedFills: statelessBaseMissing ? cachedPlusNewFills.length : fills.length,
         rateLimited: rangeResult.rateLimited,
-        statelessDelta: statelessBaseMissing,
+        statelessDelta: responseIsDelta,
         cooldownMs: shouldCooldownBeforeContinue ? TRADING_FILL_SCAN_COOLDOWN_MS : undefined,
+        countedFillIds: fills.map(fillUniqueId),
       },
     },
     ...summary,

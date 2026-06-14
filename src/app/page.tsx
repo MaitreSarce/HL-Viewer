@@ -40,6 +40,7 @@ type TradingData = {
       rateLimited: boolean;
       statelessDelta?: boolean;
       cooldownMs?: number;
+      countedFillIds?: string[];
     };
   };
   charts: {
@@ -448,6 +449,9 @@ const mergeTradingData = (base: TradingData, delta: TradingData): TradingData =>
             ...delta.meta.apiScan,
             cachedFills: base.totals.fills + delta.totals.fills,
             statelessDelta: false,
+            countedFillIds: [
+              ...new Set([...(base.meta?.apiScan?.countedFillIds ?? []), ...(delta.meta.apiScan.countedFillIds ?? [])]),
+            ],
           }
         : base.meta?.apiScan,
     },
@@ -510,6 +514,7 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
   const autoContinueInFlightRef = useRef(false);
   const autoContinueRetryCountRef = useRef(0);
   const autoContinueSessionRetryCountRef = useRef(0);
+  const countedFillIdsRef = useRef<Set<string>>(new Set());
 
   const setActiveApiScanId = useCallback((nextScanId: string) => {
     apiScanIdRef.current = nextScanId;
@@ -604,6 +609,11 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
     setAnalyzeElapsedMs(startedAt ? finishedAt - startedAt : 0);
   }, [analyzeStartedAt]);
 
+  const rememberCountedFillIds = useCallback((ids?: string[]) => {
+    if (!ids?.length) return;
+    for (const id of ids) countedFillIdsRef.current.add(id);
+  }, []);
+
   useEffect(() => {
     if (!apiScanStartedAt || !scanIsActive) return;
     const timer = window.setInterval(() => {
@@ -659,6 +669,7 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
     setTrading(null);
     setHevm(null);
     setUnitBridge(null);
+    countedFillIdsRef.current = new Set();
     autoContinueRequestedRef.current = enableAutoContinue;
     autoContinueRetryCountRef.current = 0;
     autoContinueSessionRetryCountRef.current = 0;
@@ -708,6 +719,7 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
         if (tradingRes.ok) {
           const nextTrading = tradingRes.payload as TradingData;
           setTrading(nextTrading);
+          rememberCountedFillIds(nextTrading.meta?.apiScan?.countedFillIds);
           if (enableAutoContinue && nextTrading.meta?.apiScan?.canContinue) {
             const cooldownMs = nextTrading.meta.apiScan.cooldownMs ?? (nextTrading.meta.apiScan.rateLimited ? 30_000 : 5_000);
             setApiScanMessage(`Auto continuing is enabled. Next continuation starts in ${formatDuration(cooldownMs)}.`);
@@ -793,6 +805,7 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
           continueScan: true,
           scanId: currentScanId,
           pendingWindows: trading?.meta?.apiScan?.pendingWindowsDetail ?? apiScanProgress?.pendingWindowsDetail ?? [],
+          seenFillIds: [...countedFillIdsRef.current],
         }),
       });
       const payload = await response.json().catch(() => ({}));
@@ -873,6 +886,7 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
         return;
       }
       setTrading(nextTrading);
+      rememberCountedFillIds(responseTrading.meta?.apiScan?.countedFillIds);
       autoContinueRetryCountRef.current = 0;
       autoContinueSessionRetryCountRef.current = 0;
       if (nextTrading.meta?.apiScan?.canContinue) {
@@ -935,6 +949,7 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
     apiScanProgress?.pendingWindowsDetail,
     finishAnalyzeTimer,
     nextAutoContinueDelayMs,
+    rememberCountedFillIds,
     refreshApiScanProgress,
     scheduleNextAutoContinue,
     setAutoScanBlockedState,

@@ -28,13 +28,14 @@ export async function POST(request: NextRequest) {
   const continueScan = Boolean(body.continueScan);
   const scanId = typeof body.scanId === "string" ? body.scanId : undefined;
   const fallbackWindows = Array.isArray(body.pendingWindows) ? body.pendingWindows : undefined;
+  const seenFillIds = Array.isArray(body.seenFillIds) ? body.seenFillIds.filter((id: unknown) => typeof id === "string") : undefined;
 
   if (!isEvmAddress(address)) {
     return NextResponse.json({ error: "Invalid EVM wallet address." }, { status: 400 });
   }
 
   try {
-    const result = await fetchTradingStatsFromApi(address, { continueScan, scanId, fallbackWindows });
+    const result = await fetchTradingStatsFromApi(address, { continueScan, scanId, fallbackWindows, seenFillIds });
     return NextResponse.json(result, { status: 200 });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unable to load trading stats.";
