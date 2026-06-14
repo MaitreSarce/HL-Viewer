@@ -13,6 +13,7 @@ import {
 } from "@/lib/dashboard/hyperliquid";
 import { readStringKeys, toFiniteNumber } from "@/lib/dashboard/shared";
 import { computeTwabSeriesUsdFromValuePoints, computeTwabUsdFromValuePoints } from "@/lib/dashboard/twab";
+import type { TradingApiLoadStatus } from "@/lib/dashboard/tradingQueue";
 
 export type TradingBucket = {
   volume: number;
@@ -75,6 +76,7 @@ export type TradingApiResult = TradingSummary & {
       rateLimited: boolean;
       statelessDelta?: boolean;
     };
+    apiLoad?: TradingApiLoadStatus;
   };
 };
 
