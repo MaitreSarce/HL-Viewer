@@ -2,7 +2,6 @@
 
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { createCsvZipBlob, CsvCell, CsvFile, CsvRow } from "@/lib/export/csvZip";
 
 type TradingData = {
   source: "api" | "full_export";
@@ -499,186 +498,6 @@ const mergeTradingData = (base: TradingData, delta: TradingData): TradingData =>
   };
 };
 
-const metricRow = (section: string, metric: string, value: CsvCell, tags: string, extra: CsvRow = {}): CsvRow => ({
-  section,
-  metric,
-  value,
-  tags,
-  ...extra,
-});
-
-const chartRows = (
-  section: string,
-  metric: string,
-  granularity: HistogramGranularity,
-  rows: Array<{ period: string; volume?: number; pnl?: number; twab?: number }>,
-  valueKey: "volume" | "pnl" | "twab",
-  tags: string
-): CsvRow[] =>
-  rows.map((row) => ({
-    section,
-    metric,
-    granularity,
-    period: row.period,
-    value: row[valueKey] ?? 0,
-    tags,
-  }));
-
-const jsonRows = (section: string, value: unknown, tags: string): CsvRow[] => {
-  if (Array.isArray(value)) {
-    return value.map((item, index) => ({
-      section,
-      index,
-      value: typeof item === "object" ? JSON.stringify(item) : String(item),
-      tags,
-    }));
-  }
-  if (value && typeof value === "object") {
-    return Object.entries(value as Record<string, unknown>).map(([key, item]) => ({
-      section,
-      key,
-      value: typeof item === "object" ? JSON.stringify(item) : String(item),
-      tags,
-    }));
-  }
-  return [{ section, value: value === undefined ? "" : String(value), tags }];
-};
-
-const buildAuditFiles = (address: string, trading: TradingData | null, hevm: HevmData | null, unitBridge: UnitBridgeData | null): CsvFile[] => {
-  const generatedAt = new Date().toISOString();
-  const summaryRows: CsvRow[] = [
-    metricRow("meta", "wallet", address, "Export metadata"),
-    metricRow("meta", "generated_at", generatedAt, "Export metadata"),
-  ];
-  const warningRows: CsvRow[] = [];
-  const tradingMetricRows: CsvRow[] = [];
-  const tradingChartRows: CsvRow[] = [];
-  const tradingFillRows: CsvRow[] = [];
-  const hevmMetricRows: CsvRow[] = [];
-  const hevmChartRows: CsvRow[] = [];
-  const hevmDebugRows: CsvRow[] = [];
-  const unitMetricRows: CsvRow[] = [];
-  const unitChartRows: CsvRow[] = [];
-
-  if (trading) {
-    summaryRows.push(
-      metricRow("trading", "fills_counted", trading.totals.fills, "Counted in Trading fill set"),
-      metricRow("trading", "total_volume", trading.totals.totalVolume, "Counted in Total Volume")
-    );
-    tradingMetricRows.push(
-      metricRow("outcomes", "volume", trading.totals.outcomes.volume, "Counted in OUTCOMES Volume"),
-      metricRow("outcomes", "pnl", trading.totals.outcomes.pnl, "Counted in OUTCOMES PNL"),
-      metricRow("outcomes", "fees_paid", trading.totals.outcomes.feesPaid, "Counted in OUTCOMES Fees"),
-      metricRow("outcomes", "winrate", trading.winrates.outcomes, "Counted in OUTCOMES Winrate"),
-      metricRow("xyz", "volume", trading.totals.xyz.volume, "Counted in XYZ Volume"),
-      metricRow("xyz", "pnl", trading.totals.xyz.pnl, "Counted in XYZ PNL"),
-      metricRow("xyz", "fees_paid", trading.totals.xyz.feesPaid, "Counted in XYZ Fees"),
-      metricRow("xyz", "winrate", trading.winrates.xyz, "Counted in XYZ Winrate"),
-      metricRow("perps", "volume", trading.totals.perps.volume, "Counted in PERPS Volume"),
-      metricRow("perps", "pnl", trading.totals.perps.pnl, "Counted in PERPS PNL"),
-      metricRow("perps", "fees_paid", trading.totals.perps.feesPaid, "Counted in PERPS Fees"),
-      metricRow("perps", "winrate", trading.winrates.perps, "Counted in PERPS Winrate"),
-      metricRow("spot", "volume", trading.totals.spotVolume, "Counted in SPOT Volume"),
-      metricRow("spot", "fees_paid", trading.totals.spotFeesPaid, "Counted in SPOT Fees"),
-      metricRow("spot", "twab_usd", trading.totals.spotTwab, "Counted in Spot TWAB"),
-      metricRow("vault", "twab_usd", trading.totals.vaultTwab, "Counted in Vault TWAB"),
-      metricRow("hype_staking", "twab_hype", trading.totals.hypeStakingTwab, "Counted in HYPE Staking TWAB"),
-      metricRow("unit", "volume", trading.totals.unitVolume, "Counted in UNIT Volume"),
-      metricRow("unit", "fees_paid", trading.totals.unitFeesPaid, "Counted in UNIT Fees"),
-      metricRow("unit", "trades", trading.totals.unitTrades, "Counted in UNIT Trades"),
-      metricRow("unit", "twab_usd", trading.totals.unitTwab, "Counted in UNIT TWAB"),
-      metricRow("total", "volume", trading.totals.totalVolume, "Counted in Total Volume")
-    );
-    for (const granularity of ["day", "week", "month", "year"] as const) {
-      tradingChartRows.push(
-        ...chartRows("outcomes", "volume", granularity, trading.charts.outcomes[granularity], "volume", "Counted in OUTCOMES Volume chart"),
-        ...chartRows("outcomes", "pnl", granularity, trading.charts.outcomes[granularity], "pnl", "Counted in OUTCOMES PNL chart"),
-        ...chartRows("xyz", "volume", granularity, trading.charts.xyz[granularity], "volume", "Counted in XYZ Volume chart"),
-        ...chartRows("xyz", "pnl", granularity, trading.charts.xyz[granularity], "pnl", "Counted in XYZ PNL chart"),
-        ...chartRows("perps", "volume", granularity, trading.charts.perps[granularity], "volume", "Counted in PERPS Volume chart"),
-        ...chartRows("perps", "pnl", granularity, trading.charts.perps[granularity], "pnl", "Counted in PERPS PNL chart"),
-        ...chartRows("spot", "volume", granularity, trading.charts.spot[granularity], "volume", "Counted in SPOT Volume chart"),
-        ...chartRows("unit", "volume", granularity, trading.charts.unit[granularity], "volume", "Counted in UNIT Volume chart"),
-        ...chartRows("spot", "twab", granularity, trading.charts.spotTwab[granularity], "twab", "Counted in Spot TWAB chart")
-      );
-    }
-    for (const [index, id] of (trading.meta?.apiScan?.countedFillIds ?? []).entries()) {
-      tradingFillRows.push({
-        section: "trading",
-        index,
-        fill_id: id,
-        tags: "Counted in Trading fill set; Deduplicated by fill id",
-      });
-    }
-    for (const [index, warning] of (trading.meta?.warnings ?? []).entries()) {
-      warningRows.push({ section: "trading", index, warning, tags: "Trading warning / coverage note" });
-    }
-  }
-
-  if (hevm) {
-    summaryRows.push(metricRow("hevm", "tx_count", hevm.stats.totalTxCount, "Counted in HEVM Tx Count"));
-    hevmMetricRows.push(
-      metricRow("hevm", "twab_usd", hevm.stats.twab, "Counted in TWAB HEVM"),
-      metricRow("hevm", "volume", hevm.stats.volume, "Counted in HEVM Volume"),
-      metricRow("hevm", "fees_paid", hevm.stats.feesPaid, "Counted in HEVM Fees"),
-      metricRow("hevm", "contracts_count", hevm.stats.contractsCount, "Counted in HEVM Contract Count"),
-      metricRow("hevm", "active_days", hevm.stats.activeDays, "Counted in HEVM Active Days"),
-      metricRow("hevm", "active_months", hevm.stats.activeMonths, "Counted in HEVM Active Months"),
-      metricRow("hevm", "wallet_age_days", hevm.stats.sinceFirstTx.days, "Counted in HEVM Wallet Age"),
-      metricRow("hevm", "total_tx_count", hevm.stats.totalTxCount, "Counted in HEVM Total Tx Count"),
-      metricRow("hevm", "initiated_tx_count", hevm.stats.initiatedTxCount, "Counted in HEVM Initiated Tx Count")
-    );
-    for (const granularity of ["day", "week", "month", "year"] as const) {
-      hevmChartRows.push(
-        ...chartRows("hevm", "volume", granularity, hevm.stats.charts.volume[granularity], "volume", "Counted in HEVM Volume chart"),
-        ...chartRows("hevm", "twab", granularity, hevm.stats.charts.twab[granularity], "twab", "Counted in HEVM TWAB chart")
-      );
-    }
-    hevmDebugRows.push(...jsonRows("hevm_debug", hevm.meta.debug ?? {}, "HEVM debug / audit context"));
-    for (const [index, warning] of (hevm.meta.warnings ?? []).entries()) {
-      warningRows.push({ section: "hevm", index, warning, tags: "HEVM warning / coverage note" });
-    }
-  }
-
-  if (unitBridge) {
-    summaryRows.push(metricRow("unit_bridge", "tx_count", unitBridge.stats.txCount, "Counted in Unit Bridge Tx Count"));
-    unitMetricRows.push(
-      metricRow("unit_bridge", "volume", unitBridge.stats.volume, "Counted in Unit Bridge Volume"),
-      metricRow("unit_bridge", "contracts_count", unitBridge.stats.contractsCount, "Counted in Unit Bridge Contract Count"),
-      metricRow("unit_bridge", "active_days", unitBridge.stats.activeDays, "Counted in Unit Bridge Active Days"),
-      metricRow("unit_bridge", "active_months", unitBridge.stats.activeMonths, "Counted in Unit Bridge Active Months"),
-      metricRow("unit_bridge", "source_chains_count", unitBridge.stats.sourceChainsCount, "Counted in Unit Bridge Source Chains"),
-      metricRow("unit_bridge", "destination_chains_count", unitBridge.stats.destinationChainsCount, "Counted in Unit Bridge Destination Chains"),
-      metricRow("unit_bridge", "wallet_age_days", unitBridge.stats.sinceFirstTx.days, "Counted in Unit Bridge Wallet Age"),
-      metricRow("unit_bridge", "tx_count", unitBridge.stats.txCount, "Counted in Unit Bridge Tx Count")
-    );
-    for (const granularity of ["day", "week", "month", "year"] as const) {
-      unitChartRows.push(
-        ...chartRows("unit_bridge", "volume", granularity, unitBridge.stats.charts.volume[granularity], "volume", "Counted in Unit Bridge Volume chart")
-      );
-    }
-    for (const [index, warning] of (unitBridge.meta.warnings ?? []).entries()) {
-      warningRows.push({ section: "unit_bridge", index, warning, tags: "Unit Bridge warning / coverage note" });
-    }
-  }
-
-  return [
-    { filename: "summary.csv", rows: summaryRows },
-    { filename: "trading_metrics.csv", rows: tradingMetricRows },
-    { filename: "trading_charts.csv", rows: tradingChartRows },
-    { filename: "trading_counted_fill_ids.csv", rows: tradingFillRows },
-    { filename: "hevm_metrics.csv", rows: hevmMetricRows },
-    { filename: "hevm_charts.csv", rows: hevmChartRows },
-    { filename: "hevm_debug.csv", rows: hevmDebugRows },
-    { filename: "unit_bridge_metrics.csv", rows: unitMetricRows },
-    { filename: "unit_bridge_charts.csv", rows: unitChartRows },
-    { filename: "warnings.csv", rows: warningRows },
-  ].map((file) => ({
-    ...file,
-    rows: file.rows.length > 0 ? file.rows : [{ section: file.filename.replace(".csv", ""), tags: "No loaded data for this section" }],
-  }));
-};
-
 export default function Home({ initialAddress = "" }: { initialAddress?: string }) {
   const [address, setAddress] = useState(initialAddress);
   const [activeTab, setActiveTab] = useState<TabKey>("trading");
@@ -743,7 +562,6 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
   const walletAgeDays = hevm?.stats?.sinceFirstTx?.days ?? null;
   const trimmedAddress = address.trim();
   const sharePath = trimmedAddress ? `/wallet/${encodeURIComponent(trimmedAddress)}` : "";
-  const canExportAudit = Boolean(trimmedAddress && (trading || hevm || unitBridge));
   const canContinueApiScan = Boolean(
     address.trim() &&
       (trading?.meta?.apiScan?.canContinue || apiScanProgress?.canContinue) &&
@@ -974,21 +792,6 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
   const onCompleteAnalyzeSubmit = async (event: FormEvent) => {
     event.preventDefault();
     await runAnalyzeApi(true);
-  };
-
-  const onExportAudit = () => {
-    if (!canExportAudit) return;
-    const files = buildAuditFiles(trimmedAddress, trading, hevm, unitBridge);
-    const blob = createCsvZipBlob(files);
-    const shortAddress = trimmedAddress ? `${trimmedAddress.slice(0, 6)}-${trimmedAddress.slice(-4)}` : "wallet";
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `hl-viewer-audit-${shortAddress}.zip`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
   };
 
   const onContinueApiScan = useCallback(async (options?: { automatic?: boolean }) => {
@@ -1240,14 +1043,6 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
             <span className="rounded-xl border border-sky-100 bg-sky-50 px-3 py-2 text-xs font-semibold text-sky-800">
               Around 5 min for 50k fills
             </span>
-            <button
-              type="button"
-              disabled={!canExportAudit}
-              onClick={onExportAudit}
-              className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 disabled:opacity-50"
-            >
-              Export audit file
-            </button>
             {analyzeStartedAt ? (
               <span
                 className={`rounded-xl border px-3 py-2 text-xs font-semibold ${
