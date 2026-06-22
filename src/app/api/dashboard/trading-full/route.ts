@@ -37,7 +37,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json(result, { status: 200 });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unable to load full trading history.";
-    const status = message.includes("Daily full history export limit reached") ? 429 : 502;
+    const status = message.includes("Daily full history export limit reached") || message.includes("Daily export limit reached") ? 429 : 502;
     return NextResponse.json({ error: message }, { status });
   }
 }

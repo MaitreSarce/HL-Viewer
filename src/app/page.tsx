@@ -507,7 +507,9 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
   const [loadingHevm, setLoadingHevm] = useState(false);
   const [loadingUnitBridge, setLoadingUnitBridge] = useState(false);
   const [loadingContinueApi, setLoadingContinueApi] = useState(false);
+  const [loadingFullHistory, setLoadingFullHistory] = useState(false);
   const [apiScanMessage, setApiScanMessage] = useState("");
+  const [fullHistoryMessage, setFullHistoryMessage] = useState("");
   const [error, setError] = useState("");
   const [apiScanProgress, setApiScanProgress] = useState<ApiScanProgress | null>(null);
   const [apiScanStartedAt, setApiScanStartedAt] = useState<number | null>(null);
@@ -679,6 +681,7 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
     setLoadingUnitBridge(true);
     setError("");
     setApiScanMessage("");
+    setFullHistoryMessage("");
     setApiScanProgress(null);
     setTrading(null);
     setHevm(null);
@@ -792,6 +795,60 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
   const onCompleteAnalyzeSubmit = async (event: FormEvent) => {
     event.preventDefault();
     await runAnalyzeApi(true);
+  };
+
+  const onFullHistoryAnalyze = async () => {
+    const wallet = address.trim();
+    if (!wallet) return;
+    setLoadingFullHistory(true);
+    setError("");
+    setFullHistoryMessage("Loading full history export and comparing it with the current API results...");
+    try {
+      const response = await fetch("/api/dashboard/trading-full", {
+        method: "POST",
+        cache: "no-store",
+        headers: {
+          "Content-Type": "application/json",
+          "Cache-Control": "no-cache",
+          Pragma: "no-cache",
+        },
+        body: JSON.stringify({ address: wallet }),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error((payload as { error?: string }).error ?? "Full history export failed.");
+      }
+
+      const fullHistory = payload as TradingData;
+      const apiFills = trading?.totals.fills ?? 0;
+      const apiVolume = trading?.totals.totalVolume ?? 0;
+      const fullFills = fullHistory.totals.fills;
+      const fullVolume = fullHistory.totals.totalVolume;
+      const shouldReplace =
+        !trading ||
+        fullFills > apiFills ||
+        fullHistory.totals.perps.volume > (trading.totals.perps.volume ?? 0) * 1.02 ||
+        fullVolume > apiVolume * 1.02;
+
+      if (shouldReplace) {
+        setTrading(fullHistory);
+        setAutoContinueApi(false);
+        autoContinueRequestedRef.current = false;
+        setAutoScanCompleteState(true);
+        setFullHistoryMessage(
+          `Full history export is now used for Trading stats: ${formatNum(fullFills)} fills vs ${formatNum(apiFills)} from API, ${formatUsd(fullVolume)} total volume vs ${formatUsd(apiVolume)} from API.`
+        );
+      } else {
+        setFullHistoryMessage(
+          `Full history export was loaded but API values were kept: API has ${formatNum(apiFills)} fills / ${formatUsd(apiVolume)} total volume, full history has ${formatNum(fullFills)} fills / ${formatUsd(fullVolume)}.`
+        );
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Full history export failed.";
+      setFullHistoryMessage(`Full history export failed: ${message}`);
+    } finally {
+      setLoadingFullHistory(false);
+    }
   };
 
   const onContinueApiScan = useCallback(async (options?: { automatic?: boolean }) => {
@@ -1001,7 +1058,7 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
     onContinueApiScan,
   ]);
 
-  const isLoading = loadingApi || loadingContinueApi;
+  const isLoading = loadingApi || loadingContinueApi || loadingFullHistory;
 
   return (
     <div className="mx-auto flex w-full max-w-7xl flex-1 flex-col gap-6 px-4 py-8 md:px-8">
@@ -1043,6 +1100,14 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
             <span className="rounded-xl border border-sky-100 bg-sky-50 px-3 py-2 text-xs font-semibold text-sky-800">
               Around 5 min for 50k fills
             </span>
+            <button
+              type="button"
+              disabled={isLoading || !address.trim()}
+              onClick={() => void onFullHistoryAnalyze()}
+              className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-2 text-xs font-semibold text-amber-900 transition hover:bg-amber-100 disabled:opacity-60"
+            >
+              {loadingFullHistory ? "Comparing full history..." : "Compare Full History"}
+            </button>
             {analyzeStartedAt ? (
               <span
                 className={`rounded-xl border px-3 py-2 text-xs font-semibold ${
@@ -1063,7 +1128,7 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
         </div>
       </form>
 
-      {(trading || scanIsActive || apiScanMessage) ? (
+      {(trading || scanIsActive || apiScanMessage || fullHistoryMessage) ? (
         <section className="rounded-2xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-600 shadow-sm">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="space-y-1">
@@ -1123,6 +1188,19 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
                 </span>
               ) : null}
               <p>{apiScanMessage}</p>
+            </div>
+          ) : null}
+          {fullHistoryMessage ? (
+            <div
+              className={`mt-3 rounded-xl px-3 py-2 ${
+                fullHistoryMessage.includes("failed")
+                  ? "bg-amber-50 text-amber-800"
+                  : fullHistoryMessage.includes("now used")
+                    ? "border border-amber-200 bg-amber-50 font-semibold text-amber-900"
+                    : "bg-slate-50 text-slate-700"
+              }`}
+            >
+              {fullHistoryMessage}
             </div>
           ) : null}
           {autoContinueApi && canContinueApiScan && !loadingContinueApi ? (

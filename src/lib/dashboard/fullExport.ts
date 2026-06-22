@@ -111,7 +111,13 @@ const requestJson = async <T>(url: string, init?: RequestInit): Promise<T> => {
 
   const text = await response.text();
   if (!response.ok) {
-    throw new Error(text || `Hypedexer export failed with status ${response.status}`);
+    try {
+      const payload = JSON.parse(text) as { detail?: string; message?: string };
+      throw new Error(payload.detail ?? payload.message ?? `Hypedexer export failed with status ${response.status}`);
+    } catch (error) {
+      if (error instanceof Error && !error.message.startsWith("Unexpected token")) throw error;
+      throw new Error(text || `Hypedexer export failed with status ${response.status}`);
+    }
   }
 
   return JSON.parse(text) as T;
