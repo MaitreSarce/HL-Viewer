@@ -164,7 +164,8 @@ export const calculateTwabUsd = (segments: PortfolioSegment[]) => {
 export const calculateVolumeUsd = async (
   activities: ClassifiedActivity[],
   resolver: (activity: ClassifiedActivity) => Promise<number>,
-  walletAddress?: string
+  walletAddress?: string,
+  onVolume?: (timestamp: number, usd: number) => void
 ) => {
   let totalVolumeUsd = 0;
   let swapVolumeUsd = 0;
@@ -219,6 +220,7 @@ export const calculateVolumeUsd = async (
     if (!category) continue;
 
     totalVolumeUsd += txVolumeUsd;
+    onVolume?.(txActivities[0].timestamp, txVolumeUsd);
 
     if (category === "dex") swapVolumeUsd += txVolumeUsd;
     else if (category === "bridge") bridgeVolumeUsd += txVolumeUsd;

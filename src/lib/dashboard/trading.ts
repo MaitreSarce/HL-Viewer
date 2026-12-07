@@ -5,6 +5,7 @@ import {
   PerpMetaResponse,
   fetchHyperliquidInfo,
   fetchTimeRangeWithSplit,
+  fillUniqueId,
   getFillCoinRaw,
   getFillTime,
   HyperliquidFill,
@@ -74,6 +75,7 @@ export type TradingApiResult = TradingSummary & {
       cachedFills: number;
       rateLimited: boolean;
       statelessDelta?: boolean;
+      saturatedWindow?: boolean;
       cooldownMs?: number;
       countedFillIds?: string[];
     };
@@ -126,6 +128,7 @@ type TradingScanCache = {
   requestsUsed: number;
   updatedAt: number;
   statelessBaseMissing?: boolean;
+  saturatedWindow?: boolean;
 };
 
 const TRADING_SCAN_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
@@ -186,30 +189,13 @@ const cleanupTradingScanCache = () => {
   }
 };
 
-const mergeFills = (existing: HyperliquidFill[], incoming: HyperliquidFill[]) => {
+export const mergeFills = (existing: HyperliquidFill[], incoming: HyperliquidFill[]) => {
   const deduped = new Map<string, HyperliquidFill>();
-  const keyFor = (fill: HyperliquidFill, index: number) =>
-    `${typeof fill.hash === "string" ? fill.hash : ""}:${String(fill.tid ?? "")}:${String(fill.time ?? fill.timestamp ?? "")}:${String(fill.coin ?? "")}:${String(fill.dir ?? fill.side ?? "")}:${String(fill.sz ?? "")}:${String(fill.px ?? "")}:${index}`;
-
-  for (let i = 0; i < existing.length; i += 1) {
-    const fill = existing[i];
-    const stableKey = typeof fill.hash === "string" && fill.tid !== undefined ? `${fill.hash}:${String(fill.tid)}` : keyFor(fill, i);
-    deduped.set(stableKey, fill);
-  }
-  for (let i = 0; i < incoming.length; i += 1) {
-    const fill = incoming[i];
-    const stableKey = typeof fill.hash === "string" && fill.tid !== undefined ? `${fill.hash}:${String(fill.tid)}` : keyFor(fill, existing.length + i);
-    deduped.set(stableKey, fill);
+  for (const rows of [existing, incoming]) {
+    for (const fill of rows) deduped.set(fillUniqueId(fill), fill);
   }
 
   return [...deduped.values()].sort((a, b) => getFillTime(a) - getFillTime(b));
-};
-
-const fillUniqueId = (fill: HyperliquidFill) => {
-  if (fill.tid !== undefined && fill.tid !== null) return `tid:${String(fill.tid)}`;
-  const time = String(fill.time ?? fill.timestamp ?? "");
-  const hash = typeof fill.hash === "string" ? fill.hash : "";
-  return `${hash}:${time}:${String(fill.coin ?? "")}:${String(fill.dir ?? fill.side ?? "")}:${String(fill.sz ?? "")}:${String(fill.px ?? "")}`;
 };
 
 const tradingScanCacheKey = (address: string, scanId = "default") => `${address.toLowerCase()}:${scanId || "default"}`;
@@ -485,7 +471,7 @@ const unitFeeUsdFromFill = (fill: HyperliquidFill) => {
   const fee = toFiniteNumber(readStringKeys(fill, ["fee", "fees"]));
   const px = toFiniteNumber(readStringKeys(fill, ["px", "price"]));
   const feeToken = readStringKeys(fill, ["feeToken"]).trim().toUpperCase();
-  if (!Number.isFinite(fee) || fee === 0) return 0;
+  if (!Number.isFinite(fee) || fee <= 0) return 0;
   if (isStableQuote(feeToken)) return fee;
   if (Number.isFinite(px) && px > 0) return fee * px;
   return 0;
@@ -1102,7 +1088,7 @@ export const summarizeTradingFills = (
       }
     }
 
-    if (isPerpTrade(dirUpper, coinUpper, rawCoinUpper, classificationContext)) {
+    if (!outcomeFill && !isSpotTrade(coinUpper, rawCoinUpper, classificationContext) && isPerpTrade(dirUpper, coinUpper, rawCoinUpper, classificationContext)) {
       update(perps, fill);
       addPnlPoint(perpsSeries, volume, pnl);
     }
@@ -1178,7 +1164,7 @@ export const summarizeTradingFills = (
 
 export const fetchTradingStatsFromApi = async (
   address: string,
-  options: { continueScan?: boolean; scanId?: string; fallbackWindows?: TimeWindow[]; seenFillIds?: string[] } = {}
+  options: { continueScan?: boolean; scanId?: string; fallbackWindows?: TimeWindow[]; seenFillIds?: string[]; saturatedWindow?: boolean } = {}
 ): Promise<TradingApiResult> => {
   const endTime = Date.now();
   const startTime = 0;
@@ -1227,7 +1213,7 @@ export const fetchTradingStatsFromApi = async (
       tradingScanCache.set(cacheKey, {
         rows,
         pendingWindows: progress.pendingWindows,
-        complete: progress.pendingWindows.length === 0 && !progress.truncated,
+        complete: false,
         rateLimited: progress.rateLimited,
         inProgress: true,
         requestsUsed: progress.requestsUsed,
@@ -1260,7 +1246,8 @@ export const fetchTradingStatsFromApi = async (
     }
   }
   const pendingWindows = rangeResult.pendingWindows;
-  const scanComplete = pendingWindows.length === 0 && !rangeResult.truncated;
+  const saturatedWindow = rangeResult.saturatedWindow || Boolean(shouldContinueScan && (cachedScan?.saturatedWindow || options.saturatedWindow));
+  const scanComplete = pendingWindows.length === 0 && !rangeResult.truncated && !saturatedWindow;
   const shouldCooldownBeforeContinue = pendingWindows.length > 0 && (rangeResult.rateLimited || rangeResult.requestsUsed >= TRADING_FILL_SCAN_MAX_REQUESTS);
   tradingScanCache.set(cacheKey, {
     rows: cachedPlusNewFills,
@@ -1271,6 +1258,7 @@ export const fetchTradingStatsFromApi = async (
     requestsUsed: rangeResult.requestsUsed,
     updatedAt: Date.now(),
     statelessBaseMissing,
+    saturatedWindow,
   });
   let usedFallback = false;
   let outcomeMeta: OutcomeMetaResponse | null = null;
@@ -1291,9 +1279,9 @@ export const fetchTradingStatsFromApi = async (
       user: address,
     });
     if (Array.isArray(latest)) {
-      fills = latest as HyperliquidFill[];
-      usedFallback = true;
-      warnings.push("userFillsByTime returned no rows. Fallback to the latest 2000 fills was used.");
+      fills = mergeFills([], latest as HyperliquidFill[]);
+      usedFallback = fills.length > 0;
+      if (usedFallback) warnings.push("userFillsByTime returned no rows. The latest fills fallback may miss older trades.");
     }
   }
 
@@ -1482,17 +1470,18 @@ export const fetchTradingStatsFromApi = async (
         stakingRequestUsed +
         vaultRequestUsed,
       usedFallback,
-      truncated: rangeResult.truncated,
+      truncated: rangeResult.truncated || usedFallback || saturatedWindow,
       warnings,
       dataSourceLabel: shouldContinueScan ? "Hyperliquid API (continued scan)" : "Hyperliquid API",
       apiScan: {
-        complete: scanComplete,
+        complete: scanComplete && !usedFallback,
         canContinue: pendingWindows.length > 0,
         pendingWindows: pendingWindows.length,
         pendingWindowsDetail: pendingWindows,
         cachedFills: statelessBaseMissing ? cachedPlusNewFills.length : fills.length,
         rateLimited: rangeResult.rateLimited,
         statelessDelta: responseIsDelta,
+        saturatedWindow,
         cooldownMs: shouldCooldownBeforeContinue ? TRADING_FILL_SCAN_COOLDOWN_MS : undefined,
         countedFillIds: fills.map(fillUniqueId),
       },

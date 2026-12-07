@@ -366,6 +366,7 @@ const fetchErc20Decimals = async (tokenAddress: string, cache: Map<string, numbe
   const key = tokenAddress.toLowerCase();
   if (cache.has(key)) return cache.get(key)!;
   const raw = await safeRpc("eth_call", [{ to: tokenAddress, data: "0x313ce567" }, "latest"]);
+  if (typeof raw !== "string" || !/^0x[0-9a-f]+$/i.test(raw)) return null;
   const decimals = Number(hexToBigInt(raw));
   const resolved = Number.isFinite(decimals) && decimals >= 0 && decimals <= 40 ? Math.floor(decimals) : 18;
   cache.set(key, resolved);
@@ -415,6 +416,7 @@ const syncCurrentWalletBalancesWithChain = async (
     const tokenAddress = rpcAddressFromAsset(asset);
     if (!tokenAddress) return;
     const decimals = await fetchErc20Decimals(tokenAddress, decimalsCache);
+    if (decimals === null) return;
     const rawBalance = await fetchErc20Balance(tokenAddress, wallet);
     if (rawBalance === null) return;
     const amount = bigintToFloat(rawBalance, decimals);
@@ -696,7 +698,7 @@ export const buildPortfolioTimeline = async (
 ): Promise<{ segments: PortfolioSegment[]; currentPositions: Position[]; currentPortfolioUsd: number }> => {
   const wallet = normalizeAddress(args.wallet);
   const transferActivities = dedupeTransferActivities(args.activities)
-    .filter((activity) => Number.isFinite(activity.timestamp) && activity.timestamp > 0)
+    .filter((activity) => Number.isFinite(activity.timestamp) && activity.timestamp > 0 && activity.timestamp <= args.endTimestamp)
     .sort((a, b) => (a.timestamp - b.timestamp) || (a.blockNumber - b.blockNumber));
 
   if (transferActivities.length === 0) {

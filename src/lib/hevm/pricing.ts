@@ -348,6 +348,7 @@ export const createPriceContext = async (options: PriceContextOptions = {}): Pro
     return { token, timestamp: dayStart, priceUsd, source: "onchain" };
   };
 
+  const lookupDeadline = Date.now() + 55_000;
   const resolvePriceUsd = async (token: string, timestamp: number): Promise<PriceResult> => {
     await seedHyperliquidFallbacks();
 
@@ -371,7 +372,7 @@ export const createPriceContext = async (options: PriceContextOptions = {}): Pro
       return result;
     }
 
-    if (permanentlyMissingTokens.has(symbol)) {
+    if (permanentlyMissingTokens.has(symbol) || Date.now() > lookupDeadline) {
       pushIgnored(symbol, ts);
       const missing: PriceResult = { token: symbol, timestamp: ts, priceUsd: null, source: "missing" };
       cache.set(key, missing);
@@ -481,33 +482,38 @@ export const createPriceContext = async (options: PriceContextOptions = {}): Pro
     const sample = [...dedup.values()].slice(0, legacyVolumeMode ? 500 : 2000);
     if (sample.length === 0) return;
 
-    const coins = [...new Set(sample.flatMap((x) => toCoinKeys(x.token, legacyVolumeMode)))];
-    const timestamps = [...new Set(sample.map((x) => x.timestamp))];
-
-    const payload = await safeFetchJson(DEFILLAMA_BATCH_HIST, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ coins, timestamps }),
-    });
-
-    if (!payload || typeof payload !== "object") return;
-    const items = (payload as { coins?: Record<string, { price?: number; timestamp?: number }> }).coins ?? {};
-    for (const coinKey of Object.keys(items)) {
-      const row = items[coinKey];
-      const price = Number(row?.price ?? 0);
-      const ts = Number(row?.timestamp ?? 0);
-      if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(ts) || ts <= 0) continue;
-      for (const sampleEntry of sample) {
-        if (!toCoinKeys(sampleEntry.token, legacyVolumeMode).includes(coinKey)) continue;
-        const key = `${sampleEntry.token}:${sampleEntry.timestamp}`;
-        if (cache.has(key)) continue;
-        cache.set(key, {
-          token: sampleEntry.token,
-          timestamp: sampleEntry.timestamp,
-          priceUsd: price,
-          source: "defillama",
-        });
-      }
+    // The batch endpoint returns a series per coin, not one price for the whole interval.
+    const batches: Array<typeof sample> = [];
+    for (let i = 0; i < sample.length; i += 100) batches.push(sample.slice(i, i + 100));
+    for (let i = 0; i < batches.length; i += 4) {
+      await Promise.all(batches.slice(i, i + 4).map(async (batch) => {
+        const requested: Record<string, number[]> = {};
+        for (const entry of batch) {
+          if (isStableLikeSymbol(entry.token)) continue;
+          for (const key of toCoinKeys(entry.token, legacyVolumeMode)) {
+            (requested[key] ??= []).push(entry.timestamp);
+          }
+        }
+        if (!Object.keys(requested).length) return;
+        const params = new URLSearchParams({ coins: JSON.stringify(requested), searchWidth: "12h" });
+        const payload = await safeFetchJson(`${DEFILLAMA_BATCH_HIST}?${params}`);
+        const items = (payload as { coins?: Record<string, { prices?: Array<{ timestamp: number; price: number }> }> } | null)?.coins;
+        if (!items) return;
+        for (const entry of batch) {
+          for (const coinKey of toCoinKeys(entry.token, legacyVolumeMode)) {
+            const price = (items[coinKey]?.prices ?? []).reduce<{ timestamp: number; price: number } | null>((best, row) => {
+              const distance = Math.abs(row.timestamp - entry.timestamp);
+              if (!Number.isFinite(row.price) || row.price <= 0 || distance > 43_200) return best;
+              return !best || distance < Math.abs(best.timestamp - entry.timestamp) ? row : best;
+            }, null);
+            if (!price) continue;
+            cache.set(`${entry.token}:${entry.timestamp}`, {
+              token: entry.token, timestamp: price.timestamp, priceUsd: price.price, source: "defillama",
+            });
+            break;
+          }
+        }
+      }));
     }
   };
 

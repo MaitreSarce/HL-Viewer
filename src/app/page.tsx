@@ -39,6 +39,7 @@ type TradingData = {
       cachedFills: number;
       rateLimited: boolean;
       statelessDelta?: boolean;
+      saturatedWindow?: boolean;
       cooldownMs?: number;
       countedFillIds?: string[];
     };
@@ -57,7 +58,7 @@ type HevmData = {
   stats: {
     twab: number | null;
     volume: number;
-    feesPaid: number;
+    feesPaid: number | null;
     contractsCount: number;
     activeDays: number;
     activeMonths: number;
@@ -71,6 +72,7 @@ type HevmData = {
   };
   meta: {
     warnings: string[];
+    truncated?: boolean;
     debug?: Record<string, unknown>;
   };
 };
@@ -456,7 +458,7 @@ const mergeTradingData = (base: TradingData, delta: TradingData): TradingData =>
     ...base,
     meta: {
       ...delta.meta,
-      warnings: [...(base.meta?.warnings ?? []), ...(delta.meta?.warnings ?? [])],
+      warnings: [...new Set([...(base.meta?.warnings ?? []), ...(delta.meta?.warnings ?? [])])],
       apiScan: delta.meta?.apiScan
         ? {
             ...delta.meta.apiScan,
@@ -479,6 +481,8 @@ const mergeTradingData = (base: TradingData, delta: TradingData): TradingData =>
       unitVolume: base.totals.unitVolume + delta.totals.unitVolume,
       unitFeesPaid: base.totals.unitFeesPaid + delta.totals.unitFeesPaid,
       unitTrades: base.totals.unitTrades + delta.totals.unitTrades,
+      unitTwab: base.totals.spotTwab === null ? null : base.totals.spotTwab * Math.min(1,
+        (base.totals.unitVolume + delta.totals.unitVolume) / Math.max(base.totals.spotVolume + delta.totals.spotVolume, Number.EPSILON)),
       unitTokens: [...new Set([...base.totals.unitTokens, ...delta.totals.unitTokens])].sort(),
       totalVolume: base.totals.totalVolume + delta.totals.totalVolume,
     },
@@ -591,10 +595,11 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
   const refreshApiScanProgress = useCallback(async (scanIdOverride?: string) => {
     const wallet = address.trim();
     if (!wallet) return;
+    const scanId = scanIdOverride ?? apiScanIdRef.current;
     try {
       const params = new URLSearchParams({
         address: wallet,
-        scanId: scanIdOverride ?? apiScanIdRef.current,
+        scanId,
       });
       const response = await fetch(`/api/dashboard/trading/progress?${params.toString()}`, {
         cache: "no-store",
@@ -605,6 +610,7 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
       });
       if (!response.ok) return;
       const payload = (await response.json()) as ApiScanProgress;
+      if (scanId !== apiScanIdRef.current) return;
       setApiScanProgress(payload);
     } catch {
       // Progress polling is best-effort; the main request still owns the final result.
@@ -743,6 +749,15 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
             scheduleNextAutoContinue(cooldownMs);
           } else {
             finishAfterInitialLoad = true;
+            if (nextTrading.meta?.apiScan?.complete) {
+              autoContinueRequestedRef.current = false;
+              setAutoContinueApi(false);
+              setAutoScanCompleteState(true);
+              setApiScanMessage(`Auto scan complete. ${formatNum(nextTrading.totals.fills)} fills available from the API.`);
+            } else if (nextTrading.meta?.truncated) {
+              setAutoScanBlockedState(true);
+              setApiScanMessage("API scan is partial and has no remaining windows. You can compare with Full History.");
+            }
           }
         } else {
           finishAfterInitialLoad = true;
@@ -800,6 +815,7 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
   const onFullHistoryAnalyze = async () => {
     const wallet = address.trim();
     if (!wallet) return;
+    if (loadingFullHistory || loadingTrading || loadingContinueApi || autoScanWaitingForNextRun) return;
     setLoadingFullHistory(true);
     setError("");
     setFullHistoryMessage("Loading full history export and comparing it with the current API results...");
@@ -826,12 +842,21 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
       const fullVolume = fullHistory.totals.totalVolume;
       const shouldReplace =
         !trading ||
-        fullFills > apiFills ||
-        fullHistory.totals.perps.volume > (trading.totals.perps.volume ?? 0) * 1.02 ||
-        fullVolume > apiVolume * 1.02;
+        fullFills > apiFills;
 
       if (shouldReplace) {
-        setTrading(fullHistory);
+        // Exported trades cannot replace account-history based balances.
+        setTrading({
+          ...fullHistory,
+          totals: {
+            ...fullHistory.totals,
+            spotTwab: trading?.totals.spotTwab ?? null,
+            vaultTwab: trading?.totals.vaultTwab ?? null,
+            hypeStakingTwab: trading?.totals.hypeStakingTwab ?? null,
+            unitTwab: trading?.totals.unitTwab ?? null,
+          },
+          charts: { ...fullHistory.charts, spotTwab: trading?.charts.spotTwab ?? fullHistory.charts.spotTwab },
+        });
         setAutoContinueApi(false);
         autoContinueRequestedRef.current = false;
         setAutoScanCompleteState(true);
@@ -854,7 +879,7 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
   const onContinueApiScan = useCallback(async (options?: { automatic?: boolean }) => {
     if (autoScanCompleteRef.current) return;
     if (options?.automatic && autoScanBlockedRef.current) return;
-    if (options?.automatic && autoContinueInFlightRef.current) return;
+    if (autoContinueInFlightRef.current || loadingFullHistory) return;
     autoContinueInFlightRef.current = true;
     setLoadingContinueApi(true);
     setError("");
@@ -879,6 +904,7 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
           scanId: currentScanId,
           pendingWindows: trading?.meta?.apiScan?.pendingWindowsDetail ?? apiScanProgress?.pendingWindowsDetail ?? [],
           seenFillIds: [...countedFillIdsRef.current],
+          saturatedWindow: trading?.meta?.apiScan?.saturatedWindow,
         }),
       });
       const payload = await response.json().catch(() => ({}));
@@ -1019,6 +1045,7 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
     }
   }, [
     address,
+    loadingFullHistory,
     apiScanProgress?.pendingWindowsDetail,
     finishAnalyzeTimer,
     nextAutoContinueDelayMs,
@@ -1085,14 +1112,28 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
           className="rounded-xl border border-slate-200 bg-white px-3 py-2 outline-none ring-sky-300 focus:ring"
           placeholder="EVM wallet address 0x..."
           value={address}
-          onChange={(event) => setAddress(event.target.value)}
+          disabled={isLoading || autoScanWaitingForNextRun}
+          onChange={(event) => {
+            setAddress(event.target.value);
+            autoContinueRequestedRef.current = false;
+            setAutoContinueApi(false);
+            setAutoScanBlockedState(true);
+            setActiveApiScanId(createApiScanId());
+            countedFillIdsRef.current.clear();
+            setTrading(null);
+            setHevm(null);
+            setUnitBridge(null);
+            setApiScanProgress(null);
+            setApiScanMessage("");
+            setFullHistoryMessage("");
+          }}
           required
         />
         <div className="flex flex-col gap-1">
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="submit"
-              disabled={isLoading || !address.trim()}
+              disabled={isLoading || autoScanWaitingForNextRun || !address.trim()}
               className="rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-2 font-medium text-emerald-800 transition hover:bg-emerald-100 disabled:opacity-60"
             >
               {loadingApi && autoContinueApi ? "Starting complete scan..." : "Complete Analyze via API"}
@@ -1102,7 +1143,7 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
             </span>
             <button
               type="button"
-              disabled={isLoading || !address.trim()}
+              disabled={isLoading || autoScanWaitingForNextRun || !address.trim()}
               onClick={() => void onFullHistoryAnalyze()}
               className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-2 text-xs font-semibold text-amber-900 transition hover:bg-amber-100 disabled:opacity-60"
             >
@@ -1159,7 +1200,7 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
               </label>
               <button
                 type="button"
-                disabled={!canContinueApiScan}
+                disabled={!canContinueApiScan || loadingFullHistory}
                 onClick={() => void onContinueApiScan()}
                 className="rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-2 text-xs font-semibold text-emerald-800 transition hover:bg-emerald-100 disabled:opacity-50"
               >
@@ -1347,7 +1388,7 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
                     { label: "Volume (Unit assets)", value: formatUsd(trading.totals.unitVolume) },
                     { label: "Fees paid", value: formatUsd(trading.totals.unitFeesPaid) },
                     {
-                      label: "TWAB (USD)",
+                      label: "Estimated TWAB (USD)",
                       value: formatTwabWithAge(trading.totals.unitTwab, walletAgeDays, "usd"),
                     },
                     { label: "Trades", value: formatNum(trading.totals.unitTrades) },
@@ -1422,14 +1463,19 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
         <section className="space-y-4">
           {hevm ? (
             <>
+              {hevm.meta.truncated ? (
+                <p className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+                  HyperEVM coverage is partial. Some totals may be understated. See the source warnings below.
+                </p>
+              ) : null}
               <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
                 <ZoneCard
                   title="HEVM Activity"
                   rows={[
-                    { label: "TWAB (USD)", value: formatTwabWithAge(hevm.stats.twab, walletAgeDays, "usd") },
+                    { label: "Estimated TWAB (USD)", value: formatTwabWithAge(hevm.stats.twab, walletAgeDays, "usd") },
                     { label: "Volume", value: formatUsd(hevm.stats.volume) },
-                    { label: "Fees paid", value: formatUsd(hevm.stats.feesPaid) },
-                    { label: "Different contracts", value: formatNum(hevm.stats.contractsCount) },
+                    { label: "Fees paid", value: hevm.stats.feesPaid === null ? "N/A" : formatUsd(hevm.stats.feesPaid) },
+                    { label: "Unique destinations and token contracts", value: formatNum(hevm.stats.contractsCount) },
                     { label: "Different active days", value: formatNum(hevm.stats.activeDays) },
                     { label: "Different active months", value: formatNum(hevm.stats.activeMonths) },
                     {

@@ -31,6 +31,10 @@ export type RawActivity = {
     | "hyperscan_txlist"
     | "hyperscan_tokentx"
     | "hyperscan_internal"
+    | "hl_eco_txlist"
+    | "hl_eco_tokentx"
+    | "hl_eco_internal"
+    | "hyperevmscan_txlist"
     | "rpc_receipt_log"
     | "rpc_getLogs";
 };
@@ -98,6 +102,8 @@ export type HevmIndexerResult = {
   warnings: string[];
   errors: Array<{ stage: string; message: string }>;
   dataSourcesUsed: string[];
+  coverage: { normal: boolean; tokens: boolean; internal: boolean; fees: boolean };
+  normalTotal?: number;
 };
 
 export type HevmDashboardStats = {
@@ -106,7 +112,7 @@ export type HevmDashboardStats = {
   startTime: number;
   endTime: number;
 
-  twabUsd: number;
+  twabUsd: number | null;
   twabSegments: PortfolioSegment[];
   currentPortfolioUsd: number;
   currentPositions: Position[];
@@ -157,7 +163,8 @@ export type HevmDashboardStats = {
     allActivityTxCount: number;
   };
 
-  feesPaidUsd: number;
+  feesPaidUsd: number | null;
+  volumePoints: Array<{ startTimestamp: number; totalUsd: number }>;
 
   debug: {
     ignoredTokens: Array<{ token: string; timestamp: number }>;
@@ -177,6 +184,7 @@ export type HevmDashboardStats = {
     indexer: {
       warnings: string[];
       errors: Array<{ stage: string; message: string }>;
+      partial: boolean;
     };
   };
 };

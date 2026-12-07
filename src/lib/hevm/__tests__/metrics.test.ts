@@ -8,8 +8,36 @@ import {
   calculateVolumeUsd,
 } from "@/lib/hevm/metrics";
 import { createPriceContext } from "@/lib/hevm/pricing";
+import { fetchHlEcoHistory, parseExplorerTransactions } from "@/lib/hevm/explorer";
 import { ClassifiedActivity, PortfolioSegment, RawActivity } from "@/lib/hevm/types";
 import { computeStakingTwabFromDelegatorHistory } from "@/lib/dashboard/trading";
+
+test("HyperEVMScan decodes UTC amounts and preserves gas paid on reverted transactions", () => {
+  const rows = parseExplorerTransactions(`const quickExportTransactionListData = '[{"Txhash":"0xABC","Sender":"0xDEF","Receiver":"0x123","Status":"Error","Amount":"1,200.5","TxnFee":"0.001","DateTime":"2026-01-02 03:04:05","Blockno":"12"}]';`);
+  assert.equal(rows?.[0].hash, "0xabc");
+  assert.equal(rows?.[0].value, "1200500000000000000000");
+  assert.equal(rows?.[0].feeNative, "0.001");
+  assert.equal(rows?.[0].isError, "1");
+  assert.equal(rows?.[0].timeStamp, Date.UTC(2026, 0, 2, 3, 4, 5) / 1000);
+  assert.equal(parseExplorerTransactions("<html>Unavailable</html>"), null);
+});
+
+test("hl.eco follows internal trace cursors and distinguishes provider failure from an empty wallet", async (t) => {
+  const fixture = { block: 10, tx_idx: 2, seq: 4, hash: "abc", ts: 1_700_000_000, from_a: "a", to_a: "b", value: "1" };
+  const requests: string[] = [];
+  t.mock.method(globalThis, "fetch", async (input: string) => {
+    const url = new URL(input);
+    requests.push(url.searchParams.get("before") ?? "");
+    if (url.pathname.endsWith("/token-transfers")) return new Response("Unavailable", { status: 503 });
+    const first = !url.searchParams.has("before");
+    return Response.json({ rows: first ? [fixture] : [], hasMore: first });
+  });
+  const history = await fetchHlEcoHistory("0xa", "txlistinternal");
+  assert.deepEqual(requests, ["", "10.2.4"]);
+  assert.equal(history.complete, true);
+  assert.equal(history.rows[0].traceId, 4);
+  assert.equal((await fetchHlEcoHistory("0xa", "tokentx")).complete, false);
+});
 
 test("TWAB simple example equals 350 USD", () => {
   const day = 24 * 60 * 60;

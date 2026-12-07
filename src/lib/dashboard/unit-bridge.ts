@@ -1,7 +1,7 @@
 import { ageFromTimestamp, normalizeAddress, readStringKeys, toFiniteNumber, utcDayKey, utcMonthKey } from "@/lib/dashboard/shared";
+import { fetchHyperliquidInfo } from "@/lib/dashboard/hyperliquid";
 
 const UNIT_API_BASE_URL = "https://api.hyperunit.xyz";
-const HYPERLIQUID_INFO_URL = "https://api.hyperliquid.xyz/info";
 const MAX_PAGINATION_PAGES = 500;
 const EXCLUDED_ASSETS = new Set(["ena"]);
 
@@ -187,6 +187,7 @@ const fetchUnitOperationsPage = async (address: string, cursor?: string): Promis
   const response = await fetch(url.toString(), {
     method: "GET",
     cache: "no-store",
+    signal: AbortSignal.timeout(10_000),
   });
 
   const payload = await parseJson(response);
@@ -198,22 +199,15 @@ const fetchUnitOperationsPage = async (address: string, cursor?: string): Promis
     throw new Error(message || `Unit operations request failed (${response.status})`);
   }
 
-  if (!payload || typeof payload !== "object") return {};
+  if (!payload || typeof payload !== "object" || !Array.isArray((payload as UnitOperationsPage).operations)) {
+    throw new Error("Unit operations returned an unexpected response.");
+  }
   return payload as UnitOperationsPage;
 };
 
 const fetchAllMids = async (): Promise<Record<string, number>> => {
-  const response = await fetch(HYPERLIQUID_INFO_URL, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ type: "allMids" }),
-    cache: "no-store",
-  });
-
-  const payload = await parseJson(response);
-  if (!response.ok || !payload || typeof payload !== "object") {
-    throw new Error(`allMids request failed (${response.status})`);
-  }
+  const payload = await fetchHyperliquidInfo<Record<string, unknown>>({ type: "allMids" });
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("Invalid mid-prices.");
 
   const mids: Record<string, number> = {};
   for (const [key, value] of Object.entries(payload as Record<string, unknown>)) {
@@ -234,8 +228,8 @@ const resolveAssetPrice = (asset: string, mids: Record<string, number>): number 
 
 const dedupeOperations = (operations: UnitOperationRecord[]): UnitOperationRecord[] => {
   const keyed = new Map<string, UnitOperationRecord>();
-  operations.forEach((operation, index) => {
-    const id = readStringKeys(operation as Record<string, unknown>, ["operationId", "sourceTxHash"]).trim();
+  operations.forEach((operation) => {
+    const id = operation.operationId?.trim();
     const key =
       id ||
       [
@@ -244,7 +238,8 @@ const dedupeOperations = (operations: UnitOperationRecord[]): UnitOperationRecor
         normalizeAsset(operation.asset),
         String(operation.sourceAmount ?? ""),
         String(parseOperationTime(operation)),
-        String(index),
+        String(operation.sourceTxHash ?? ""),
+        String(operation.destinationTxHash ?? ""),
       ].join("|");
     keyed.set(key, operation);
   });
@@ -333,7 +328,7 @@ const computeUnitBridgeStats = (
     );
   }
 
-  const first = Number.isFinite(firstTxTime) ? firstTxTime : null;
+  const first = firstTxTime === Number.MAX_SAFE_INTEGER ? null : firstTxTime;
   return {
     volume: volumeUsd,
     contractsCount: contracts.size,
@@ -403,7 +398,7 @@ export const fetchUnitBridgeStats = async (address: string): Promise<UnitBridgeA
     );
   }
 
-  const dedupedOperations = dedupeOperations(allOperations);
+  const dedupedOperations = dedupeOperations(allOperations).filter((operation) => operation.state === "done");
   const stats = computeUnitBridgeStats(dedupedOperations, mids, warnings);
 
   warnings.push("Unit bridge volume is estimated in USD from source amounts and current Hyperliquid mid-prices.");

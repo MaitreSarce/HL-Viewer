@@ -69,13 +69,18 @@ const nextPeriodStartMs = (timestampMs: number, granularity: TwabGranularity): n
   return d.getTime();
 };
 
-const normalizePoints = (points: TwabValuePoint[]): TwabValuePoint[] =>
-  points
-    .filter((p) => Number.isFinite(p.timeSec) && p.timeSec > 0 && Number.isFinite(p.valueUsd))
-    .sort((a, b) => a.timeSec - b.timeSec);
+const normalizePoints = (points: TwabValuePoint[], endTimeSec: number): TwabValuePoint[] => {
+  const byTimestamp = new Map<number, TwabValuePoint>();
+  for (const point of points) {
+    if (Number.isFinite(point.timeSec) && point.timeSec > 0 && point.timeSec <= endTimeSec && Number.isFinite(point.valueUsd)) {
+      byTimestamp.set(point.timeSec, point);
+    }
+  }
+  return [...byTimestamp.values()].sort((a, b) => a.timeSec - b.timeSec);
+};
 
 export const computeTwabUsdFromValuePoints = (pointsRaw: TwabValuePoint[], endTimeSec: number): number | null => {
-  const points = normalizePoints(pointsRaw);
+  const points = normalizePoints(pointsRaw, endTimeSec);
   if (points.length === 0) return null;
 
   let area = 0;
@@ -88,19 +93,19 @@ export const computeTwabUsdFromValuePoints = (pointsRaw: TwabValuePoint[], endTi
     lastT = p.timeSec;
     lastV = p.valueUsd;
   }
-  const end = Math.max(lastT, Math.floor(endTimeSec));
+  const end = endTimeSec;
   if (end > lastT) area += Math.max(0, lastV) * (end - lastT);
   const duration = Math.max(0, end - points[0].timeSec);
   if (duration <= 0) return lastV > 0 ? lastV : null;
   const twab = area / duration;
-  return twab > 0 ? twab : null;
+  return twab;
 };
 
 export const computeTwabSeriesUsdFromValuePoints = (
   pointsRaw: TwabValuePoint[],
   endTimeSec: number
 ): Record<TwabGranularity, Array<{ period: string; twab: number }>> => {
-  const points = normalizePoints(pointsRaw);
+  const points = normalizePoints(pointsRaw, endTimeSec);
   const empty = { day: [], week: [], month: [], year: [] } as Record<
     TwabGranularity,
     Array<{ period: string; twab: number }>

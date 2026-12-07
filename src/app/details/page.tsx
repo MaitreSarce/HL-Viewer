@@ -56,8 +56,9 @@ export default function DetailsPage() {
           The dashboard can also request a full history export from the Hypedexer/Enigma
           exporter referenced by Hyperliquid docs. HL-Viewer requests this export from `2023-01-01` to tomorrow UTC. The export is a
           `.csv.gz` file with `time, coin, dir, px, sz, ntl, fee, feeToken, closedPnl, hash`, then the same classification and metric
-          engine is reused. HL-Viewer compares fill counts and keeps whichever source is more complete. The full export is limited to
-          one request per wallet/user per UTC day and shows a quota message if the daily export is already used.
+          engine is reused. Compare Full History selects the export when it contains more fills. A higher fill count does not prove
+          that every historical trade is available. Account-history Spot, Vault, staking and Unit TWAB values are retained from the API.
+          The provider can enforce an export quota per server IP, shared between users; the app displays the provider error if reached.
         </p>
         <p>Base formulas per fill:</p>
         <p>- Volume = `abs(px * sz)`</p>
@@ -106,21 +107,21 @@ export default function DetailsPage() {
         />
         <Metric
           name="Fills counted"
-          explanation="Number of deduplicated fills returned by the API flow."
+          explanation="Number of deduplicated fills from the active API or export source. Scan complete means the API time windows were exhausted; it does not guarantee the endpoint exposes the entire wallet history."
         />
         <Metric
           name="Fees paid (Outcomes / XYZ / Perps)"
           explanation="For each bucket, fees are summed from fill `fee` only when `fee > 0` (actual paid fee). Negative values (maker rebates/credits) are not counted as paid fees."
         />
         <p>
-          Important: categories are not exclusive. The same fill can contribute to multiple buckets (for example Outcomes and
-          Perps), exactly as implemented in the calculation logic.
+          Outcomes, Spot and Perps are exclusive for the total volume. XYZ is a subset of Perps, and Unit is a subset of Spot.
         </p>
       </Block>
 
       <Block title="HEVM">
         <p>
-          Source: HyperEVM explorer datasets `txlist`, `tokentx`, and `txlistinternal`, with pagination and de-duplication.
+          Source: Etherscan V2 when configured with HyperEVM access, or hl.eco indexed activity and HyperEVMScan transaction pages.
+          The dashboard flags partial history and missing prices.
         </p>
 
         <Metric
@@ -140,27 +141,27 @@ export default function DetailsPage() {
         />
         <Metric
           name="Fees paid (USD)"
-          explanation="Primary method: outgoing `txlist` rows from Etherscan V2 (chainid 999), including failed tx if gas was spent; fee is `gasUsed * gasPrice` in HYPE, converted to USD with latest HYPE/USD. Fallback uses legacy API sources."
+          explanation="Outgoing transaction fees in HYPE, including failed transactions that used gas. Fees come from explorer rows or receipts and are converted with the historical daily HYPE price. Missing fees or prices make the USD total partial."
         />
         <Metric
-          name="Different contracts"
-          explanation="Unique `to` addresses from outgoing account transactions (`txlist`), excluding zero address."
+          name="Unique destinations and token contracts"
+          explanation="Distinct destination addresses and token contract addresses across the indexed activity."
         />
         <Metric
           name="Different active days"
-          explanation="Number of UTC days with at least 1 outgoing account transaction."
+          explanation="Number of UTC days with at least one indexed activity."
         />
         <Metric
           name="Different active months"
-          explanation="Number of UTC months with at least 3 outgoing account transactions."
+          explanation="Number of UTC months with at least one indexed activity."
         />
         <Metric
           name="Since first tx (d/m/y)"
-          explanation="Primary method: Etherscan V2 `txlist` (chainid 999) when `ETHERSCAN_API_KEY` is configured. Fallback method: HyperevmScan page parsing, then legacy API rows."
+          explanation="Earliest recovered timestamp across indexed transactions and transfers and HyperEVMScan transaction pages."
         />
         <Metric
           name="Total tx (explorer-style)"
-          explanation="Primary method: Etherscan V2 `txlist` row count (chainid 999) when `ETHERSCAN_API_KEY` is configured. Fallback method: HyperevmScan page metadata, then legacy API rows."
+          explanation="HyperEVMScan's reported transaction total when available, otherwise the indexed top-level transaction count."
         />
         <Metric
           name="Initiated tx (wallet actions)"
@@ -180,7 +181,7 @@ export default function DetailsPage() {
 
         <Metric
           name="Volume (USD)"
-          explanation="Estimated from operation `sourceAmount` converted by asset decimals, multiplied by current Hyperliquid `allMids` prices (not historical-at-time)."
+          explanation="Completed operations only. The source amount is converted by asset decimals and multiplied by the current Hyperliquid mid-price, so this USD volume is an estimate."
         />
         <Metric
           name="Different contracts"

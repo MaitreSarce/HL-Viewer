@@ -8,7 +8,7 @@ export type HevmApiResult = {
   stats: {
     twab: number | null;
     volume: number;
-    feesPaid: number;
+    feesPaid: number | null;
     contractsCount: number;
     activeDays: number;
     activeMonths: number;
@@ -132,7 +132,7 @@ export const fetchHevmStatsFromApi = async (address: string): Promise<HevmApiRes
     address,
     period: { startTime: stats.startTime * 1000, endTime: stats.endTime * 1000 },
     stats: {
-      twab: Number.isFinite(stats.twabUsd) ? Number(stats.twabUsd.toFixed(2)) : null,
+      twab: stats.twabUsd === null ? null : Number(stats.twabUsd.toFixed(2)),
       volume: stats.volume.totalVolumeUsd,
       feesPaid: stats.feesPaidUsd,
       contractsCount: stats.contracts.touchedContracts,
@@ -143,14 +143,15 @@ export const fetchHevmStatsFromApi = async (address: string): Promise<HevmApiRes
       initiatedTxCount: stats.txCounts.sentAccountTxCount,
       firstTxTime: firstTsMs,
       charts: {
-        volume: buildVolumeSeries(segments),
+        volume: buildVolumeSeries(stats.volumePoints),
         twab: buildTwabSeries(segments),
       },
     },
     meta: {
       requestsUsed: 0,
-      truncated: false,
+      truncated: stats.debug.indexer.partial,
       warnings: [
+        ...stats.debug.indexer.warnings,
         "HEVM TWAB uses event-by-event reconstruction from transfer flows and values wallet-held assets conservatively to avoid DeFi double-counting.",
         "Use HEVM debug panel to inspect tx/volume/price decomposition and confidence score.",
       ],

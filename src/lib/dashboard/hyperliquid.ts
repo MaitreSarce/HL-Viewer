@@ -1,7 +1,7 @@
 import { normalizeAddress, readStringKeys, toFiniteNumber } from "@/lib/dashboard/shared";
 
 const HYPERLIQUID_INFO_URL = "https://api.hyperliquid.xyz/info";
-const DEFAULT_INFO_REQUEST_SPACING_MS = 220;
+const DEFAULT_INFO_REQUEST_SPACING_MS = 1_000;
 const DEFAULT_INFO_REQUEST_JITTER_MS = 80;
 
 type JsonBody = Record<string, unknown>;
@@ -23,7 +23,7 @@ export type HyperliquidFill = {
   closedPnl?: string;
   hash?: string;
   oid?: number;
-  tid?: number;
+  tid?: number | string;
   fee?: string;
   feeToken?: string;
   [key: string]: unknown;
@@ -131,13 +131,13 @@ const getLimiterState = (): HyperliquidInfoLimiterState => {
 };
 
 const getInfoRequestSpacingMs = () => {
-  const configured = Number(process.env.HL_INFO_REQUEST_SPACING_MS ?? "");
+  const configured = Number(process.env.HL_INFO_REQUEST_SPACING_MS ?? NaN);
   if (Number.isFinite(configured) && configured >= 0) return Math.floor(configured);
   return DEFAULT_INFO_REQUEST_SPACING_MS;
 };
 
 const getInfoRequestJitterMs = () => {
-  const configured = Number(process.env.HL_INFO_REQUEST_JITTER_MS ?? "");
+  const configured = Number(process.env.HL_INFO_REQUEST_JITTER_MS ?? NaN);
   if (Number.isFinite(configured) && configured >= 0) return Math.floor(configured);
   return DEFAULT_INFO_REQUEST_JITTER_MS;
 };
@@ -182,6 +182,7 @@ export const fetchHyperliquidInfo = async <T>(body: JsonBody): Promise<T> => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
       cache: "no-store",
+      signal: AbortSignal.timeout(12_000),
     });
 
     let payload: unknown = null;
@@ -192,6 +193,11 @@ export const fetchHyperliquidInfo = async <T>(body: JsonBody): Promise<T> => {
     }
 
     if (response.ok) {
+      // Fill/history pages cost one additional API weight per 20 returned rows.
+      if (Array.isArray(payload) && ["userFills", "userFillsByTime", "userFunding", "userNonFundingLedgerUpdates", "delegatorHistory", "delegatorRewards"].includes(String(body.type))) {
+        const state = getLimiterState();
+        state.nextAvailableAt = Math.max(state.nextAvailableAt, Date.now() + Math.ceil(payload.length / 20) * 50);
+      }
       return payload as T;
     }
 
@@ -252,6 +258,14 @@ export type TimeScopedRow = {
   tid?: number | string;
 };
 
+export const fillUniqueId = (fill: HyperliquidFill): string => {
+  const hash = typeof fill.hash === "string" ? fill.hash.toLowerCase() : "";
+  if (fill.tid !== undefined && fill.tid !== null) {
+    return `${hash}:tid:${String(fill.tid)}:${String(fill.coin ?? "")}`;
+  }
+  return JSON.stringify([hash, fill.time ?? fill.timestamp, fill.coin, fill.dir ?? fill.side, fill.sz, fill.px, fill.oid, fill.fee, fill.closedPnl]);
+};
+
 const rowTime = (row: TimeScopedRow): number => {
   const value = toFiniteNumber(row.time ?? row.timestamp ?? 0);
   return value > 0 ? Math.floor(value) : 0;
@@ -273,6 +287,7 @@ export type RangeFetchResult<T> = {
   truncated: boolean;
   rateLimited: boolean;
   pendingWindows: TimeWindow[];
+  saturatedWindow: boolean;
 };
 
 type SplitFetchOptions<T extends TimeScopedRow> = {
@@ -283,6 +298,7 @@ type SplitFetchOptions<T extends TimeScopedRow> = {
   pageLimit: number;
   minWindowMs?: number;
   maxRequests?: number;
+  maxDurationMs?: number;
   extraBody?: Record<string, unknown>;
   initialWindows?: TimeWindow[];
   onProgress?: (progress: RangeFetchResult<T>) => void;
@@ -299,6 +315,7 @@ export const fetchTimeRangeWithSplit = async <T extends TimeScopedRow>(
     pageLimit,
     minWindowMs = 60 * 1000,
     maxRequests = 140,
+    maxDurationMs = 45_000,
     extraBody = {},
     initialWindows,
     onProgress,
@@ -309,14 +326,16 @@ export const fetchTimeRangeWithSplit = async <T extends TimeScopedRow>(
   let requestsUsed = 0;
   let truncated = false;
   let rateLimited = false;
+  let saturatedWindow = false;
   let pendingWindows: TimeWindow[] = [];
+  const deadline = Date.now() + maxDurationMs;
 
   const reportProgress = () => {
     if (!onProgress) return;
     const deduped = new Map<string, T>();
     for (let i = 0; i < buffered.length; i += 1) {
       const row = buffered[i];
-      deduped.set(rowKey(row, i), row);
+      deduped.set(type === "userFillsByTime" ? fillUniqueId(row as HyperliquidFill) : rowKey(row, i), row);
     }
     const rows = [...deduped.values()].sort((a, b) => rowTime(a) - rowTime(b));
     onProgress({
@@ -324,12 +343,13 @@ export const fetchTimeRangeWithSplit = async <T extends TimeScopedRow>(
       requestsUsed,
       truncated,
       rateLimited,
+      saturatedWindow,
       pendingWindows: pendingWindows.length > 0 ? pendingWindows : [...queue],
     });
   };
 
   while (queue.length > 0) {
-    if (requestsUsed >= maxRequests) {
+    if (requestsUsed >= maxRequests || (requestsUsed > 0 && Date.now() >= deadline)) {
       truncated = true;
       pendingWindows = [...queue];
       reportProgress();
@@ -371,27 +391,18 @@ export const fetchTimeRangeWithSplit = async <T extends TimeScopedRow>(
 
     const rows = payload as T[];
     const windowWidth = current.endTime - current.startTime;
-    const shouldSplit = rows.length >= pageLimit && windowWidth > minWindowMs;
+    const shouldSplit = rows.length >= pageLimit && windowWidth >= Math.max(1, minWindowMs);
 
     if (shouldSplit) {
       const mid = current.startTime + Math.floor(windowWidth / 2);
-      if (mid <= current.startTime || mid >= current.endTime) {
-        buffered.push(...rows);
-        truncated = true;
-        reportProgress();
-        continue;
-      }
-
-      queue.push({ startTime: mid, endTime: current.endTime });
+      queue.push({ startTime: mid + 1, endTime: current.endTime });
       queue.push({ startTime: current.startTime, endTime: mid });
       continue;
     }
 
     if (rows.length >= pageLimit) {
       truncated = true;
-      pendingWindows = [current, ...queue];
-      reportProgress();
-      break;
+      saturatedWindow = true;
     }
 
     buffered.push(...rows);
@@ -401,12 +412,12 @@ export const fetchTimeRangeWithSplit = async <T extends TimeScopedRow>(
   const deduped = new Map<string, T>();
   for (let i = 0; i < buffered.length; i += 1) {
     const row = buffered[i];
-    deduped.set(rowKey(row, i), row);
+    deduped.set(type === "userFillsByTime" ? fillUniqueId(row as HyperliquidFill) : rowKey(row, i), row);
   }
 
   const rows = [...deduped.values()].sort((a, b) => rowTime(a) - rowTime(b));
 
-  return { rows, requestsUsed, truncated, rateLimited, pendingWindows };
+  return { rows, requestsUsed, truncated, rateLimited, pendingWindows, saturatedWindow };
 };
 
 export const getFillCoinRaw = (fill: HyperliquidFill): string => {

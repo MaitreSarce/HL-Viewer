@@ -4,6 +4,7 @@ import {
   buildPerpCoinSet,
   buildSpotCoinSet,
   buildUnitSpotIdSet,
+  mergeFills,
   summarizeTradingFills,
   TradingApiResult,
 } from "@/lib/dashboard/trading";
@@ -99,6 +100,7 @@ const requestJson = async <T>(url: string, init?: RequestInit): Promise<T> => {
     },
     redirect: "manual",
     cache: "no-store",
+    signal: AbortSignal.timeout(10_000),
   });
 
   if (response.status >= 300 && response.status < 400) {
@@ -111,13 +113,12 @@ const requestJson = async <T>(url: string, init?: RequestInit): Promise<T> => {
 
   const text = await response.text();
   if (!response.ok) {
+    let message = text || `Hypedexer export failed with status ${response.status}`;
     try {
       const payload = JSON.parse(text) as { detail?: string; message?: string };
-      throw new Error(payload.detail ?? payload.message ?? `Hypedexer export failed with status ${response.status}`);
-    } catch (error) {
-      if (error instanceof Error && !error.message.startsWith("Unexpected token")) throw error;
-      throw new Error(text || `Hypedexer export failed with status ${response.status}`);
-    }
+      message = payload.detail ?? payload.message ?? message;
+    } catch { /* Keep non-JSON upstream errors readable. */ }
+    throw new Error(message);
   }
 
   return JSON.parse(text) as T;
@@ -147,6 +148,7 @@ const downloadHypedexerJob = async (jobId: string) => {
   const response = await fetch(`${HYPEDEXER_API_BASE}/fills/export/jobs/${jobId}/download`, {
     headers: { Origin: HYPEDEXER_ORIGIN },
     cache: "no-store",
+    signal: AbortSignal.timeout(25_000),
   });
   if (!response.ok) throw new Error(`Could not download full export file (${response.status}).`);
   return Buffer.from(await response.arrayBuffer());
@@ -181,13 +183,15 @@ export const parseHypedexerCsvGz = (buffer: Buffer): HyperliquidFill[] => {
   const header = parseCsvLine(lines[0] ?? "");
   const indexByName = new Map(header.map((name, index) => [name, index]));
 
-  return lines.slice(1).map((line, rowIndex) => {
+  return mergeFills([], lines.slice(1).map((line) => {
     const cells = parseCsvLine(line);
     const read = (name: string) => cells[indexByName.get(name) ?? -1] ?? "";
     const timeRaw = read("time");
-    const timeMs = Number.isFinite(Date.parse(`${timeRaw.replace(" ", "T")}Z`))
-      ? Date.parse(`${timeRaw.replace(" ", "T")}Z`)
-      : 0;
+    const isoTime = timeRaw.replace(" ", "T");
+    const timeMs = /^\d+$/.test(timeRaw)
+      ? Number(timeRaw) * (timeRaw.length <= 10 ? 1000 : 1)
+      : Date.parse(/[zZ]$|[+-]\d{2}:\d{2}$/.test(isoTime) ? isoTime : `${isoTime}Z`);
+    if (!Number.isFinite(timeMs) || timeMs <= 0) throw new Error("Full history export contains an invalid timestamp.");
 
     return {
       coin: read("coin"),
@@ -199,9 +203,9 @@ export const parseHypedexerCsvGz = (buffer: Buffer): HyperliquidFill[] => {
       closedPnl: read("closedPnl"),
       hash: read("hash"),
       time: timeMs,
-      tid: rowIndex,
+      ...(read("tid") ? { tid: read("tid") } : {}),
     };
-  });
+  }));
 };
 
 const waitForHypedexerJob = async (jobId: string) => {

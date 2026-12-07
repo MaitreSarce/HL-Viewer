@@ -181,54 +181,47 @@ export const buildHevmDashboardStats = async (wallet: string): Promise<HevmDashb
     return cached.value;
   }
 
-  const protocols = await safe(() => fetchProtocolRegistry(), []);
+  const [protocols, indexer, explorerSnapshot] = await Promise.all([
+    safe(() => fetchProtocolRegistry(), []),
+    indexWalletActivity(wallet),
+    safe(() => fetchExplorerSnapshot(wallet), { totalTx: 0, firstSeenTimestamp: 0 }),
+  ]);
+  if (!indexer.coverage.normal && !indexer.coverage.tokens && !indexer.coverage.internal && indexer.activities.length === 0) {
+    throw new Error("HyperEVM history is temporarily unavailable from the explorers. Please retry HEVM.");
+  }
   const adapters = buildAdapters(protocols);
-
-  const indexer = await safe(
-    () => indexWalletActivity(wallet),
-    { activities: [], warnings: ["Indexer failed, returning empty dataset."], errors: [], dataSourcesUsed: [] }
-  );
   const rawActivities = indexer.activities;
 
   const { classified, unclassified } = classifyActivities(rawActivities, adapters);
 
   const { context: priceContext, warmup, ignoredTokens, priceErrors } = await createPriceContext();
-  await safe(
-    () =>
-      warmup(
-        classified.flatMap((activity) => [
-          {
-            token: activity.token || "HYPE",
-            timestamp: activity.timestamp,
-          },
-          {
-            token: activity.tokenSymbol || activity.token || "HYPE",
-            timestamp: activity.timestamp,
-          },
-        ])
-      ),
-    undefined
-  );
-
+  const timelinePrices = warmup(classified.filter((row) => (row.amount ?? 0) > 0)
+    .flatMap((row) => [row.token || "HYPE", row.tokenSymbol || row.token || "HYPE"]
+      .map((token) => ({ token, timestamp: row.timestamp }))));
   const adapterById = new Map(adapters.map((adapter) => [adapter.id, adapter]));
   const volumeClassified = buildLegacyVolumeActivities(classified);
+  const volumePoints: HevmDashboardStats["volumePoints"] = [];
   const volumeResultPromise = safe(async () => {
     const {
       context: volumePriceContext,
       warmup: warmupVolumePrices,
+      ignoredTokens: unpricedVolumeTokens,
     } = await createLegacyVolumePriceContext();
     await warmupVolumePrices(
-      volumeClassified.map((activity) => ({
+      volumeClassified.filter((activity) => (activity.amount ?? 0) > 0).map((activity) => ({
         token: activity.token || "HYPE",
         timestamp: activity.timestamp,
       }))
     );
 
+    let usedCurrentVolumePrice = false;
     const volume = await calculateVolumeUsd(volumeClassified, async (activity) => {
       const adapter = adapterById.get(activity.protocolId);
       if (!adapter) return 0;
+      const price = await volumePriceContext.resolvePriceUsd(activity.token || "HYPE", activity.timestamp);
+      if (price.source === "fallback_current") usedCurrentVolumePrice = true;
       return adapter.getVolumeUsd(activity, volumePriceContext);
-    }, wallet);
+    }, wallet, (startTimestamp, totalUsd) => volumePoints.push({ startTimestamp, totalUsd }));
 
     const bridge = await calculateBridgeVolume(volumeClassified, async (activity) => {
       const adapter = adapterById.get(activity.protocolId);
@@ -236,25 +229,10 @@ export const buildHevmDashboardStats = async (wallet: string): Promise<HevmDashb
       return adapter.getVolumeUsd(activity, volumePriceContext);
     }, wallet);
 
-    return { volume, bridge };
+    return { volume, bridge, unpricedVolumeTokens, usedCurrentVolumePrice };
   }, null);
 
-  await safe(
-    async () => {
-      await calculateVolumeUsd(classified, async (activity) => {
-        const adapter = adapterById.get(activity.protocolId);
-        if (!adapter) return 0;
-        return adapter.getVolumeUsd(activity, priceContext);
-      }, wallet);
-      await calculateBridgeVolume(classified, async (activity) => {
-        const adapter = adapterById.get(activity.protocolId);
-        if (!adapter) return 0;
-        return adapter.getVolumeUsd(activity, priceContext);
-      }, wallet);
-    },
-    undefined
-  );
-
+  await safe(() => timelinePrices, undefined);
   const timeline = await safe(
     () =>
       buildPortfolioTimeline({
@@ -292,8 +270,7 @@ export const buildHevmDashboardStats = async (wallet: string): Promise<HevmDashb
   const normalTxCount = new Set(
     rawActivities.filter((activity) => activity.type === "normal_tx").map((activity) => activity.txHash)
   ).size;
-  const explorerSnapshot = await safe(() => fetchExplorerSnapshot(wallet), { totalTx: 0, firstSeenTimestamp: 0 });
-  const explorerTotalTxCount = explorerSnapshot.totalTx;
+  const explorerTotalTxCount = explorerSnapshot.totalTx || indexer.normalTotal || 0;
   const walletAgeWithExplorer =
     explorerSnapshot.firstSeenTimestamp > 0 &&
     (walletAge.firstSeenTimestamp <= 0 || explorerSnapshot.firstSeenTimestamp < walletAge.firstSeenTimestamp)
@@ -303,12 +280,24 @@ export const buildHevmDashboardStats = async (wallet: string): Promise<HevmDashb
           ageDays: Math.floor(Math.max(0, now - explorerSnapshot.firstSeenTimestamp) / 86400),
         }
       : walletAge;
-  const hypeNow = await priceContext.resolvePriceUsd("HYPE", now);
-  const feesPaidUsd = await calculateFeesPaidUsd(rawActivities, wallet, async (timestamp) => {
-    void timestamp;
-    return hypeNow.priceUsd ?? 0;
+  const feePriceContext = await createPriceContext();
+  const feeRows = rawActivities.filter((row) => row.type === "normal_tx" && row.from === wallet && (row.feeNative ?? 0) > 0);
+  await feePriceContext.warmup(feeRows.map((row) => ({ token: "HYPE", timestamp: row.timestamp })));
+  let missingFeePrices = false;
+  const feesPaidUsd = await calculateFeesPaidUsd(feeRows, wallet, async (timestamp) => {
+    const price = await feePriceContext.context.resolvePriceUsd("HYPE", timestamp);
+    if (price.priceUsd === null || price.source === "fallback_current") {
+      missingFeePrices = true;
+      return 0;
+    }
+    return price.priceUsd;
   });
-
+  const missingVolumePrices = Boolean(volumeResult?.unpricedVolumeTokens.length);
+  const partial = Object.values(indexer.coverage).some((available) => !available) || !volumeResult || missingFeePrices || missingVolumePrices;
+  if (missingFeePrices) indexer.warnings.push("Historical HYPE prices are missing for some fees.");
+  if (!volumeResult) indexer.warnings.push("HyperEVM volume could not be calculated.");
+  if (missingVolumePrices) indexer.warnings.push("Unpriced token transfers were excluded from HyperEVM volume.");
+  if (volumeResult?.usedCurrentVolumePrice) indexer.warnings.push("Some HyperEVM transfers use a current-price estimate.");
   const protocolClassification: Record<string, number> = {};
   for (const activity of classified) {
     const key = `${activity.protocolName} (${activity.category})`;
@@ -346,7 +335,7 @@ export const buildHevmDashboardStats = async (wallet: string): Promise<HevmDashb
     chainId: 999,
     startTime: twab.startTime || walletAgeWithExplorer.firstSeenTimestamp || now,
     endTime: twab.endTime || twabEndTimestamp,
-    twabUsd: twab.twabUsd,
+    twabUsd: timeline.segments.length ? twab.twabUsd : null,
     twabSegments: timeline.segments,
     currentPortfolioUsd: timeline.currentPortfolioUsd,
     currentPositions: timeline.currentPositions,
@@ -356,9 +345,10 @@ export const buildHevmDashboardStats = async (wallet: string): Promise<HevmDashb
     walletAge: walletAgeWithExplorer,
     bridge,
     txCounts,
-    feesPaidUsd,
+    feesPaidUsd: feesPaidUsd > 0 || (indexer.coverage.fees && !missingFeePrices) ? feesPaidUsd : null,
+    volumePoints: volumeResult ? volumePoints : [],
     debug: {
-      ignoredTokens,
+      ignoredTokens: [...ignoredTokens, ...(volumeResult?.unpricedVolumeTokens ?? [])],
       unknownContracts,
       unclassifiedActivities: unclassified,
       priceErrors,
@@ -392,11 +382,12 @@ export const buildHevmDashboardStats = async (wallet: string): Promise<HevmDashb
       indexer: {
         warnings: indexer.warnings,
         errors: indexer.errors,
+        partial,
       },
     },
   };
 
-  hevmStatsCache.set(cacheKey, {
+  if (!partial) hevmStatsCache.set(cacheKey, {
     value: result,
     expiresAtMs: nowMs + HEVM_STATS_CACHE_TTL_MS,
   });

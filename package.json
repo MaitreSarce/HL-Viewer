@@ -7,7 +7,8 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test:hevm": "tsx --test src/lib/hevm/__tests__/metrics.test.ts"
+    "test:hevm": "tsx --test src/lib/hevm/__tests__/metrics.test.ts",
+    "test:scan": "tsx --test src/lib/dashboard/__tests__/scan.test.ts"
   },
   "dependencies": {
     "next": "16.2.6",

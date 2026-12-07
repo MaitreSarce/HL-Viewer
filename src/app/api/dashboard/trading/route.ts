@@ -23,11 +23,14 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  const body = await request.json().catch(() => ({}));
+  const payload = await request.json().catch(() => null);
+  const body = payload && typeof payload === "object" ? payload : {};
   const address = normalizeAddress(typeof body.address === "string" ? body.address : "");
   const continueScan = Boolean(body.continueScan);
   const scanId = typeof body.scanId === "string" ? body.scanId : undefined;
-  const fallbackWindows = Array.isArray(body.pendingWindows) ? body.pendingWindows : undefined;
+  const fallbackWindows = Array.isArray(body.pendingWindows)
+    ? body.pendingWindows.filter((window: unknown) => window && typeof window === "object")
+    : undefined;
   const seenFillIds = Array.isArray(body.seenFillIds) ? body.seenFillIds.filter((id: unknown) => typeof id === "string") : undefined;
 
   if (!isEvmAddress(address)) {
@@ -35,7 +38,9 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const result = await fetchTradingStatsFromApi(address, { continueScan, scanId, fallbackWindows, seenFillIds });
+    const result = await fetchTradingStatsFromApi(address, {
+      continueScan, scanId, fallbackWindows, seenFillIds, saturatedWindow: body.saturatedWindow === true,
+    });
     return NextResponse.json(result, { status: 200 });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unable to load trading stats.";
