@@ -2,6 +2,7 @@ import { ExplorerAction, History } from "@/lib/hevm/explorer";
 
 const BASE_URL = "https://trace.hypurrscan.io/api/v1/indexed";
 const MAX_PAGES = 100;
+const OFFSET_PAGE_SIZE = 1000;
 type TraceAction = ExplorerAction | "nft";
 
 const STREAMS = {
@@ -14,6 +15,23 @@ const STREAMS = {
 type Row = History["rows"][number];
 const isRecord = (value: unknown): value is Row => typeof value === "object" && value !== null && !Array.isArray(value);
 const isRawInteger = (value: unknown): value is string => typeof value === "string" && /^\d+$/.test(value);
+
+const requestPage = (path: string, body: Row, deadline: number) => fetch(`${BASE_URL}/${path}`, {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify(body),
+  cache: "no-store",
+  signal: AbortSignal.timeout(Math.max(1, Math.min(7_000, deadline - Date.now()))),
+});
+
+const retryPage = async (path: string, body: Row, deadline: number) => {
+  const response = await requestPage(path, body, deadline);
+  if (response.status !== 429) return response;
+  const wait = Number(response.headers.get("retry-after")) * 1000;
+  if (!Number.isFinite(wait) || wait < 1_000 || Date.now() + wait + 3_000 >= deadline) return response;
+  await new Promise((resolve) => setTimeout(resolve, wait));
+  return requestPage(path, body, deadline);
+};
 
 const normalize = (action: TraceAction, row: Row): Row | null => {
   const hash = typeof row.tx_hash === "string" ? row.tx_hash.toLowerCase() : "";
@@ -54,6 +72,42 @@ const isNativeMovement = (row: Row) =>
   /^(CALL|CREATE2?|SELFDESTRUCT|SUICIDE)$/i.test(String(row.call_type ?? "")) &&
   isRawInteger(row.value) && /[1-9]/.test(row.value);
 
+const readOffsetHistory = async (wallet: string, action: "txlist" | "tokentx", deadline: number): Promise<History | null> => {
+  const path = action === "txlist" ? "transactions" : "erc20-transfers";
+  const rowsKey = action === "txlist" ? "transactions" : "transfers";
+  const totalCap = action === "txlist" ? 10_000 : 100_000;
+  const source = `hypurrtrace:${action}`;
+  const items = new Map<string, Row>();
+  let total: number | undefined;
+  let valid = true;
+  for (let offset = 0; offset < 20_000 && Date.now() < deadline; offset += OFFSET_PAGE_SIZE) {
+    try {
+      const response = await retryPage(path, { address: wallet, limit: OFFSET_PAGE_SIZE, offset, order: "asc" }, deadline);
+      if (!response.ok) break;
+      const payload: unknown = await response.json();
+      if (!isRecord(payload) || payload.success !== true || !Array.isArray(payload[rowsKey])) break;
+      const count = payload.total;
+      if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0 || count >= totalCap || count > 20_000) return null;
+      if (total !== undefined && count !== total) valid = false;
+      total = count;
+      for (const raw of payload[rowsKey]) {
+        const row = isRecord(raw) ? normalize(action, raw) : null;
+        if (!row) { valid = false; continue; }
+        const key = `${row.hash}:${row.logIndex ?? ""}`;
+        if (items.has(key)) valid = false;
+        items.set(key, row);
+      }
+      if (items.size >= count || payload[rowsKey].length < OFFSET_PAGE_SIZE) {
+        const complete = valid && items.size === count;
+        return { rows: [...items.values()], complete, source, total: action === "txlist" && complete ? count : undefined };
+      }
+    } catch {
+      break;
+    }
+  }
+  return items.size ? { rows: [...items.values()], complete: false, source } : null;
+};
+
 export async function fetchTraceHistory(wallet: string, action: TraceAction): Promise<History> {
   const stream = STREAMS[action];
   const rows: Row[] = [];
@@ -61,7 +115,10 @@ export async function fetchTraceHistory(wallet: string, action: TraceAction): Pr
   const internal = action === "txlistinternal";
   const seen = new Set<string>();
   const cursors = new Set<string>();
-  const deadline = Date.now() + 22_000;
+  const deadline = Date.now() + 45_000;
+  const offsetResult = action === "txlist" || action === "tokentx"
+    ? await readOffsetHistory(wallet, action, deadline) : null;
+  if (offsetResult?.complete) return offsetResult;
   let cursor: string | undefined;
   let valid = true;
   for (let page = 0; page < MAX_PAGES && Date.now() < deadline; page++) {
@@ -69,13 +126,7 @@ export async function fetchTraceHistory(wallet: string, action: TraceAction): Pr
       const request = stream.bulk
         ? { addresses: [wallet], limit: 250, order: "asc", cursors: cursor ? { [wallet]: cursor } : undefined }
         : { address: wallet, limit: 1000, order: "asc", pagination: internal ? "cursor" : undefined, cursor };
-      const response = await fetch(`${BASE_URL}/${stream.path}`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(request),
-        cache: "no-store",
-        signal: AbortSignal.timeout(Math.max(1, Math.min(7_000, deadline - Date.now()))),
-      });
+      const response = await retryPage(stream.path, request, deadline);
       if (!response.ok) break;
       const payload: unknown = await response.json();
       if (!isRecord(payload) || payload.success !== true) break;
@@ -95,7 +146,10 @@ export async function fetchTraceHistory(wallet: string, action: TraceAction): Pr
         } else valid = false;
       }
 
-      if (result.has_more === false) return { rows, complete: valid, source, total: action === "txlist" && valid ? rows.length : undefined };
+      if (result.has_more === false) {
+        if (!valid && offsetResult && offsetResult.rows.length > rows.length) return offsetResult;
+        return { rows, complete: valid, source, total: action === "txlist" && valid ? rows.length : undefined };
+      }
       const next = result.next_cursor;
       if (result.has_more !== true || !batch.length || typeof next !== "string" || !next || cursors.has(next)) break;
       cursor = next;
@@ -104,5 +158,5 @@ export async function fetchTraceHistory(wallet: string, action: TraceAction): Pr
       break;
     }
   }
-  return { rows, complete: false, source };
+  return offsetResult && offsetResult.rows.length > rows.length ? offsetResult : { rows, complete: false, source };
 }
