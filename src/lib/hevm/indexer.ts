@@ -1,5 +1,6 @@
 import { normalizeAddress, readStringKeys, toFiniteNumber } from "@/lib/dashboard/shared";
 import { fetchExplorerTransactions, fetchHlEcoHistory } from "@/lib/hevm/explorer";
+import { fetchTraceHistory } from "@/lib/hevm/traceExplorer";
 import { isCoreBridgeSystemAddress } from "@/lib/hevm/bridge";
 import { HevmIndexerResult, RawActivity } from "@/lib/hevm/types";
 
@@ -76,6 +77,10 @@ const readGasFeeNative = (row: Record<string, unknown>) => {
   return totalWei / 1e18;
 };
 
+const hasIndexedFee = (row: ExplorerRow) =>
+  String(row.feeNative ?? "").trim() !== "" ||
+  (toFiniteNumber(row.gasUsed) > 0 && toFiniteNumber(row.effectiveGasPrice ?? row.gasPrice) > 0);
+
 const isBridgeSystemAddress = (value?: string) => isCoreBridgeSystemAddress(value);
 
 const safeFetchJson = async (url: string) => {
@@ -92,9 +97,9 @@ const safeFetchJson = async (url: string) => {
   }
 };
 
-const jsonRpc = async (method: string, params: unknown[]) => {
+const jsonRpc = async (method: string, params: unknown[], timeoutMs = FETCH_TIMEOUT_MS) => {
   const controller = new AbortController();
-  const t = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+  const t = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(HYPEREVM_RPC_URL, {
       method: "POST",
@@ -289,7 +294,17 @@ const fetchExplorerAction = async (action: ExplorerAction, address: string) => {
   }
 
   const [history, explorer] = await Promise.all([
-    fetchHlEcoHistory(address, action),
+    (async () => {
+      const primary = await fetchHlEcoHistory(address, action);
+      if (primary.complete) return primary;
+      const fallback = await fetchTraceHistory(address, action);
+      if ((fallback.complete && fallback.rows.length >= primary.rows.length) || fallback.rows.length > primary.rows.length) {
+        mergedWarnings.push(`HEVM ${action}: primary history incomplete or unavailable; using HypurrTrace.`);
+        return fallback;
+      }
+      mergedErrors.push({ stage: `hypurrtrace:${action}`, message: "No usable history from fallback explorer." });
+      return primary;
+    })(),
     action === "txlist" ? fetchExplorerTransactions(address) : Promise.resolve(null),
   ]);
   if (!history.complete && !explorer?.complete) {
@@ -299,15 +314,16 @@ const fetchExplorerAction = async (action: ExplorerAction, address: string) => {
   const rows = history.rows.map((row) => {
     const matching = explorerByHash.get(row.hash);
     explorerByHash.delete(row.hash);
-    return matching ? { ...row, feeNative: matching.feeNative, isError: matching.isError } : row;
+    return matching ? { ...row, feeNative: matching.feeNative ?? row.feeNative, isError: matching.isError ?? row.isError } : row;
   });
   rows.push(...explorerByHash.values());
   if (action === "txlist") {
-    const missing = rows.filter((row) => row.from === address && !row.feeNative);
+    const missing = rows.filter((row) => row.from === address && !hasIndexedFee(row));
+    const feeDeadline = Date.now() + 8_000;
     // Recover a small number of gaps without requiring thousands of receipt calls.
-    for (let i = 0; i < Math.min(missing.length, 20); i += 5) {
+    for (let i = 0; i < Math.min(missing.length, 20) && Date.now() < feeDeadline; i += 5) {
       await Promise.all(missing.slice(i, Math.min(i + 5, 20)).map(async (row) => {
-        const receipt = await jsonRpc("eth_getTransactionReceipt", [row.hash]);
+        const receipt = await jsonRpc("eth_getTransactionReceipt", [row.hash], Math.max(1, feeDeadline - Date.now()));
         if (!isObject(receipt) || typeof receipt.gasUsed !== "string" || typeof receipt.effectiveGasPrice !== "string") return;
         const gasUsed = Number(receipt.gasUsed);
         const gasPrice = Number(receipt.effectiveGasPrice);
@@ -318,7 +334,7 @@ const fetchExplorerAction = async (action: ExplorerAction, address: string) => {
     }
   }
   const feesComplete = action !== "txlist" ||
-    (Boolean(history.complete || explorer?.complete) && rows.every((row) => row.from !== address || String(row.feeNative ?? "").trim() !== ""));
+    (Boolean(history.complete || explorer?.complete) && rows.every((row) => row.from !== address || hasIndexedFee(row)));
   if (!feesComplete) mergedWarnings.push("Some outgoing transaction fees were unavailable. Any displayed fee total is partial.");
   return {
     rows,
@@ -332,6 +348,7 @@ const fetchExplorerAction = async (action: ExplorerAction, address: string) => {
 };
 
 const enrichMissingTimestamps = async (activities: RawActivity[]) => {
+  const deadline = Date.now() + 10_000;
   const blockNumbers = [
     ...new Set(
       activities
@@ -342,15 +359,17 @@ const enrichMissingTimestamps = async (activities: RawActivity[]) => {
   if (blockNumbers.length === 0) return false;
 
   const tsByBlock = new Map<number, number>();
+  for (const row of activities) if (row.blockNumber > 0 && row.timestamp > 0) tsByBlock.set(row.blockNumber, row.timestamp);
+  const missing = blockNumbers.filter((block) => !tsByBlock.has(block));
   const concurrency = 10;
-  for (let i = 0; i < blockNumbers.length; i += concurrency) {
-    const chunk = blockNumbers.slice(i, i + concurrency);
+  for (let i = 0; i < missing.length && Date.now() < deadline; i += concurrency) {
+    const chunk = missing.slice(i, i + concurrency);
     await Promise.all(
       chunk.map(async (blockNumber) => {
         const result = await jsonRpc("eth_getBlockByNumber", [
           `0x${blockNumber.toString(16)}`,
           false,
-        ]);
+        ], Math.max(1, deadline - Date.now()));
         if (!result || typeof result !== "object") return;
         const blockTs = toHexInt(String((result as Record<string, unknown>).timestamp ?? "0x0"));
         if (blockTs > 0) tsByBlock.set(blockNumber, blockTs);
@@ -364,6 +383,38 @@ const enrichMissingTimestamps = async (activities: RawActivity[]) => {
     if (blockTs && blockTs > 0) activity.timestamp = blockTs;
   }
   return tsByBlock.size > 0;
+};
+
+const readDecimals = (value: unknown) => {
+  if ((typeof value !== "string" || !/^\d+$/.test(value.trim())) && typeof value !== "number") return null;
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 0 && n <= 255 ? n : null;
+};
+
+const recoverTokenDecimals = async (rows: ExplorerRow[]) => {
+  const known = new Map<string, number>();
+  const missing = new Set<string>();
+  const deadline = Date.now() + 8_000;
+  const address = (row: ExplorerRow) => normalizeAddress(readStringKeys(row, ["contractAddress", "tokenAddress"]));
+  for (const row of rows) {
+    const token = address(row);
+    if (!/^0x[0-9a-f]{40}$/.test(token)) continue;
+    const decimals = readDecimals(row.tokenDecimal);
+    if (decimals === null) missing.add(token);
+    else known.set(token, decimals);
+  }
+  const unresolved = [...missing].filter((token) => !known.has(token)).slice(0, 32);
+  for (let i = 0; i < unresolved.length && Date.now() < deadline; i += 8) {
+    await Promise.all(unresolved.slice(i, i + 8).map(async (token) => {
+      const raw = await jsonRpc("eth_call", [{ to: token, data: "0x313ce567" }, "latest"], Math.max(1, deadline - Date.now()));
+      if (typeof raw !== "string" || !/^0x[0-9a-f]{64}$/i.test(raw)) return;
+      const decimals = readDecimals(Number(raw));
+      if (decimals !== null) known.set(token, decimals);
+    }));
+  }
+  for (const row of rows) {
+    if (readDecimals(row.tokenDecimal) === null) row.tokenDecimal = known.get(address(row));
+  }
 };
 
 export const indexWalletActivity = async (walletAddress: string): Promise<HevmIndexerResult> => {
@@ -387,6 +438,7 @@ export const indexWalletActivity = async (walletAddress: string): Promise<HevmIn
 
   const normalRows = normalRes.rows;
   const tokenRows = tokenRes.rows;
+  await recoverTokenDecimals(tokenRows);
   const internalRows = internalRes.rows;
   let tokenPrecisionMissing = false;
 
@@ -404,7 +456,8 @@ export const indexWalletActivity = async (walletAddress: string): Promise<HevmIn
     const dir = direction(wallet, from, to);
     const source = normalRes.source.startsWith("etherscan_v2")
       ? "etherscan_v2_txlist"
-      : normalRes.source.startsWith("hl_eco") ? "hl_eco_txlist" : "hyperevmscan_txlist";
+      : normalRes.source.startsWith("hypurrtrace") ? "hypurrtrace_txlist"
+        : normalRes.source.startsWith("hl_eco") ? "hl_eco_txlist" : "hyperevmscan_txlist";
 
     out.push({
       txHash,
@@ -465,15 +518,15 @@ export const indexWalletActivity = async (walletAddress: string): Promise<HevmIn
     const to = normalizeAddress(readStringKeys(row, ["to"]));
     const tokenAddress = normalizeAddress(readStringKeys(row, ["contractAddress", "tokenAddress"]));
     const tokenSymbol = readStringKeys(row, ["tokenSymbol", "symbol"]).toUpperCase();
-    const decimals = String(row.tokenDecimal ?? "").trim() ? Number(row.tokenDecimal) : NaN;
+    const decimals = readDecimals(row.tokenDecimal);
     const amountRaw = String(row.value ?? "0");
-    const validDecimals = Number.isInteger(decimals) && decimals >= 0 && decimals <= 255;
-    const amount = validDecimals ? rawToFloat(amountRaw, decimals) : 0;
+    const validDecimals = decimals !== null;
+    const amount = decimals !== null ? rawToFloat(amountRaw, decimals) : 0;
     if (!validDecimals && toFiniteNumber(amountRaw) > 0) tokenPrecisionMissing = true;
     const dir = direction(wallet, from, to);
     const source = tokenRes.source.startsWith("etherscan_v2")
       ? "etherscan_v2_tokentx"
-      : "hl_eco_tokentx";
+      : tokenRes.source.startsWith("hypurrtrace") ? "hypurrtrace_tokentx" : "hl_eco_tokentx";
     const rawLogIndex = toFiniteNumber(row.logIndex);
     const logIndex = row.logIndex != null ? Math.floor(rawLogIndex) : undefined;
 
@@ -526,7 +579,7 @@ export const indexWalletActivity = async (walletAddress: string): Promise<HevmIn
     const dir = direction(wallet, from, to);
     const source = internalRes.source.startsWith("etherscan_v2")
       ? "etherscan_v2_internal"
-      : "hl_eco_internal";
+      : internalRes.source.startsWith("hypurrtrace") ? "hypurrtrace_internal" : "hl_eco_internal";
 
     out.push({
       txHash,
@@ -565,7 +618,8 @@ export const indexWalletActivity = async (walletAddress: string): Promise<HevmIn
   if (rpcBlocksUsed) dataSourcesUsed.add("rpc:eth_getBlockByNumber");
 
   const activities = dedupeActivities(out).filter((a) => a.timestamp > 0);
-  if (out.some((a) => a.timestamp <= 0)) warnings.push("Some activity was excluded because its block timestamp could not be recovered.");
+  const missingTimestamps = out.some((a) => a.timestamp <= 0);
+  if (missingTimestamps) warnings.push("Some activity was excluded because its block timestamp could not be recovered.");
   if (tokenPrecisionMissing) warnings.push("Some ERC-20 transfers lack token precision and were excluded from USD calculations.");
   if (activities.length === 0) {
     warnings.push("No HEVM activity detected from explorer sources.");
@@ -576,7 +630,10 @@ export const indexWalletActivity = async (walletAddress: string): Promise<HevmIn
     warnings,
     errors,
     dataSourcesUsed: [...dataSourcesUsed],
-    coverage: { normal: normalRes.complete, tokens: tokenRes.complete && !tokenPrecisionMissing, internal: internalRes.complete, fees: normalRes.feesComplete },
+    coverage: { normal: normalRes.complete && !missingTimestamps,
+      tokens: tokenRes.complete && !out.some((a) => a.type === "erc20_transfer" && a.timestamp <= 0),
+      internal: internalRes.complete, fees: normalRes.feesComplete },
+    tokenPrecisionComplete: !tokenPrecisionMissing,
     normalTotal: normalRes.total,
   };
 };

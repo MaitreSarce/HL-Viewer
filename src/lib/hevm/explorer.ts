@@ -35,7 +35,21 @@ const scanRow = (wallet: string, action: ExplorerAction, row: Row): Row => {
   };
 };
 
-export async function fetchHlEcoHistory(wallet: string, action: ExplorerAction): Promise<History> {
+const tokenScans = new Map<string, Promise<History>>();
+
+export async function fetchHlEcoHistory(wallet: string, action: ExplorerAction, positionTokensOnly = false): Promise<History> {
+  if (action !== "tokentx") return fetchHistory(wallet, action);
+  if (!tokenScans.has(wallet)) {
+    tokenScans.set(wallet, fetchHistory(wallet, action).finally(() => tokenScans.delete(wallet)));
+  }
+  const history = await tokenScans.get(wallet)!;
+  const rows = positionTokensOnly
+    ? history.rows.filter((row) => row.standard === "erc721" || row.standard === "erc1155")
+    : history.rows.filter((row) => row.standard === "erc20").map((row) => scanRow(wallet, action, row));
+  return { ...history, rows };
+}
+
+async function fetchHistory(wallet: string, action: ExplorerAction): Promise<History> {
   const suffix = action === "txlist" ? "" : action === "tokentx" ? "/token-transfers" : "/internal";
   const rows: Row[] = [];
   const deadline = Date.now() + 55_000;
@@ -70,7 +84,7 @@ export async function fetchHlEcoHistory(wallet: string, action: ExplorerAction):
         const key = `${row.hash}:${row.log_idx ?? ""}:${row.seq ?? ""}:${row.sub_idx ?? ""}`;
         if (typeof row.hash !== "string" || seen.has(key)) continue;
         seen.add(key);
-        if (action !== "tokentx" || row.standard === "erc20") rows.push(scanRow(wallet, action, row));
+        rows.push(action === "tokentx" ? row : scanRow(wallet, action, row));
       }
       if (!pagination.hasMore) {
         const complete = !pagination.capNote && (total === undefined || seen.size === total);

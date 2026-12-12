@@ -20,6 +20,12 @@ You can start editing the page by modifying `app/page.tsx`. The page auto-update
 
 This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
 
+## HyperEVM TWAB
+
+Set the optional server-side `HEVM_ARCHIVE_RPC_URL` to an archive-capable HyperEVM mainnet RPC (chain 999) with historical `eth_call` and `eth_getBalance`. The app checks whether the endpoint serves historical state. Without this setting it uses a rate-limited public RPC, so DeFi estimates can be partial.
+
+Supported positions are valued at wallet events and weekly archive checkpoints. The HEVM Debug panel lists unsupported contracts and missing archive samples or prices. A partial estimate is not a guaranteed lower bound.
+
 ## Learn More
 
 To learn more about Next.js, take a look at the following resources:

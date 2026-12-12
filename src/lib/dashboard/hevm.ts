@@ -7,14 +7,14 @@ export type HevmApiResult = {
   period: { startTime: number; endTime: number };
   stats: {
     twab: number | null;
-    volume: number;
+    volume: number | null;
     feesPaid: number | null;
     contractsCount: number;
     activeDays: number;
     activeMonths: number;
     sinceFirstTx: { days: number; months: number; years: number };
-    totalTxCount: number;
-    initiatedTxCount: number;
+    totalTxCount: number | null;
+    initiatedTxCount: number | null;
     firstTxTime: number | null;
     charts: {
       volume: Record<"day" | "week" | "month" | "year", Array<{ period: string; volume: number }>>;
@@ -25,6 +25,12 @@ export type HevmApiResult = {
     requestsUsed: number;
     truncated: boolean;
     warnings: string[];
+    twabWarnings: string[];
+    noActivity: boolean;
+    volumePartial: boolean;
+    feesPartial: boolean;
+    normalHistoryPartial: boolean;
+    totalTxCountPartial: boolean;
     debug?: Record<string, unknown>;
   };
 };
@@ -113,12 +119,9 @@ export const fetchHevmStatsFromApi = async (address: string): Promise<HevmApiRes
   const normalTxCountFromDebug = Number(
     (stats.debug as unknown as { txCountBreakdown?: { normal?: number } })?.txCountBreakdown?.normal ?? 0
   );
-  const explorerStyleTxCount =
-    explorerTotalFromDebug > 0
-      ? explorerTotalFromDebug
-      : normalTxCountFromDebug > 0
-        ? normalTxCountFromDebug
-        : stats.txCounts.allActivityTxCount;
+  const { coverage, noActivity, volumePartial, feesPartial } = stats.debug.indexer;
+  // Keep the explorer-style definition even when only token or internal history loaded.
+  const explorerStyleTxCount = explorerTotalFromDebug || normalTxCountFromDebug || (coverage.normal ? 0 : null);
 
   const segments = stats.twabSegments.map((s) => ({
     startTimestamp: s.startTimestamp,
@@ -133,26 +136,31 @@ export const fetchHevmStatsFromApi = async (address: string): Promise<HevmApiRes
     period: { startTime: stats.startTime * 1000, endTime: stats.endTime * 1000 },
     stats: {
       twab: stats.twabUsd === null ? null : Number(stats.twabUsd.toFixed(2)),
-      volume: stats.volume.totalVolumeUsd,
+      volume: stats.volume.totalVolumeUsd === 0 && volumePartial && !noActivity ? null : stats.volume.totalVolumeUsd,
       feesPaid: stats.feesPaidUsd,
       contractsCount: stats.contracts.touchedContracts,
       activeDays: stats.activePeriods.activeDays,
       activeMonths: stats.activePeriods.activeMonths,
       sinceFirstTx: since,
       totalTxCount: explorerStyleTxCount,
-      initiatedTxCount: stats.txCounts.sentAccountTxCount,
+      initiatedTxCount: stats.txCounts.sentAccountTxCount || (coverage.normal ? 0 : null),
       firstTxTime: firstTsMs,
       charts: {
         volume: buildVolumeSeries(stats.volumePoints),
-        twab: buildTwabSeries(segments),
+        twab: buildTwabSeries(stats.twabUsd === null ? [] : segments),
       },
     },
     meta: {
       requestsUsed: 0,
       truncated: stats.debug.indexer.partial,
+      twabWarnings: stats.debug.twabSummary.warnings,
+      noActivity,
+      volumePartial,
+      feesPartial,
+      normalHistoryPartial: !coverage.normal,
+      totalTxCountPartial: !coverage.normal && !explorerTotalFromDebug,
       warnings: [
         ...stats.debug.indexer.warnings,
-        "HEVM TWAB uses event-by-event reconstruction from transfer flows and values wallet-held assets conservatively to avoid DeFi double-counting.",
         "Use HEVM debug panel to inspect tx/volume/price decomposition and confidence score.",
       ],
       debug: stats.debug as unknown as Record<string, unknown>,

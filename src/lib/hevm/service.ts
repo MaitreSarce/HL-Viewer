@@ -1,4 +1,5 @@
 import { buildAdapters } from "@/lib/hevm/adapters";
+import { buildArchivedAccountPositions } from "@/lib/hevm/accountPositions";
 import { indexWalletActivity } from "@/lib/hevm/indexer";
 import {
   calculateActivePeriods,
@@ -10,7 +11,10 @@ import {
   calculateVolumeUsd,
   calculateWalletAge,
 } from "@/lib/hevm/metrics";
-import { buildPortfolioTimeline } from "@/lib/hevm/portfolioTimeline";
+import { buildPortfolioTimeline, hasTwabTransferHistory } from "@/lib/hevm/portfolioTimeline";
+import { createPositionArchive } from "@/lib/hevm/positionArchive";
+import { buildPositionIntervals, loadPositionTransfers } from "@/lib/hevm/positionLedger";
+import { addExposuresToTimeline, Exposure, valuePositionIntervals } from "@/lib/hevm/positionValuation";
 import { createLegacyVolumePriceContext, createPriceContext } from "@/lib/hevm/pricing";
 import { fetchProtocolRegistry } from "@/lib/hevm/protocolRegistry";
 import { ClassifiedActivity, HevmDashboardStats, RawActivity } from "@/lib/hevm/types";
@@ -20,6 +24,13 @@ const FETCH_TIMEOUT_MS = 6000;
 const TWAB_SNAPSHOT_GRANULARITY_SECONDS = 3600;
 const HEVM_STATS_CACHE_TTL_MS = 5 * 60 * 1000;
 const HEVM_STATS_CACHE_MAX_SIZE = 200;
+
+export class HevmHistoryUnavailableError extends Error {
+  constructor() {
+    super("HyperEVM history is temporarily unavailable from the explorers. Please retry HEVM.");
+    this.name = "HevmHistoryUnavailableError";
+  }
+}
 
 type HevmStatsCacheEntry = {
   expiresAtMs: number;
@@ -171,6 +182,7 @@ const fetchExplorerSnapshot = async (wallet: string) => {
 };
 
 export const buildHevmDashboardStats = async (wallet: string): Promise<HevmDashboardStats> => {
+  const deadline = Date.now() + 200_000;
   const now = Math.floor(Date.now() / 1000);
   const twabEndTimestamp = Math.max(0, Math.min(now, toStableTwabSnapshotTimestamp(now)));
   const cacheKey = `${wallet.toLowerCase()}:${twabEndTimestamp}`;
@@ -181,23 +193,24 @@ export const buildHevmDashboardStats = async (wallet: string): Promise<HevmDashb
     return cached.value;
   }
 
+  const positionHistoryPromise = safe(() => loadPositionTransfers(wallet), { complete: false, transfers: [] });
   const [protocols, indexer, explorerSnapshot] = await Promise.all([
     safe(() => fetchProtocolRegistry(), []),
     indexWalletActivity(wallet),
     safe(() => fetchExplorerSnapshot(wallet), { totalTx: 0, firstSeenTimestamp: 0 }),
   ]);
-  if (!indexer.coverage.normal && !indexer.coverage.tokens && !indexer.coverage.internal && indexer.activities.length === 0) {
-    throw new Error("HyperEVM history is temporarily unavailable from the explorers. Please retry HEVM.");
+  const positionHistory = await positionHistoryPromise;
+  if (!indexer.coverage.normal && !indexer.coverage.tokens && !indexer.coverage.internal &&
+    indexer.activities.length === 0 && explorerSnapshot.totalTx === 0 &&
+    !positionHistory.complete && positionHistory.transfers.length === 0) {
+    throw new HevmHistoryUnavailableError();
   }
   const adapters = buildAdapters(protocols);
   const rawActivities = indexer.activities;
 
   const { classified, unclassified } = classifyActivities(rawActivities, adapters);
 
-  const { context: priceContext, warmup, ignoredTokens, priceErrors } = await createPriceContext();
-  const timelinePrices = warmup(classified.filter((row) => (row.amount ?? 0) > 0)
-    .flatMap((row) => [row.token || "HYPE", row.tokenSymbol || row.token || "HYPE"]
-      .map((token) => ({ token, timestamp: row.timestamp }))));
+  const { context: priceContext, warmup, ignoredTokens, priceErrors } = await createPriceContext({ twabMode: true, deadlineMs: deadline });
   const adapterById = new Map(adapters.map((adapter) => [adapter.id, adapter]));
   const volumeClassified = buildLegacyVolumeActivities(classified);
   const volumePoints: HevmDashboardStats["volumePoints"] = [];
@@ -206,7 +219,7 @@ export const buildHevmDashboardStats = async (wallet: string): Promise<HevmDashb
       context: volumePriceContext,
       warmup: warmupVolumePrices,
       ignoredTokens: unpricedVolumeTokens,
-    } = await createLegacyVolumePriceContext();
+    } = await createLegacyVolumePriceContext(deadline);
     await warmupVolumePrices(
       volumeClassified.filter((activity) => (activity.amount ?? 0) > 0).map((activity) => ({
         token: activity.token || "HYPE",
@@ -232,18 +245,55 @@ export const buildHevmDashboardStats = async (wallet: string): Promise<HevmDashb
     return { volume, bridge, unpricedVolumeTokens, usedCurrentVolumePrice };
   }, null);
 
-  await safe(() => timelinePrices, undefined);
-  const timeline = await safe(
-    () =>
-      buildPortfolioTimeline({
-        wallet,
-        activities: classified,
-        adapters,
-        priceContext,
-        endTimestamp: twabEndTimestamp,
-      }),
-    { segments: [], currentPositions: [], currentPortfolioUsd: 0 }
-  );
+  const walletAge = calculateWalletAge(rawActivities);
+  const earliest = [walletAge.firstSeenTimestamp, explorerSnapshot.firstSeenTimestamp,
+    ...positionHistory.transfers.map((row) => row.timestamp)].filter((time) => time > 0);
+  const timelineStart = earliest.reduce((oldest, time) => Math.min(oldest, time), Number.POSITIVE_INFINITY);
+  const completeTwabHistory = hasTwabTransferHistory(indexer.coverage) &&
+    (walletAge.firstSeenTimestamp === timelineStart || !rawActivities.length);
+  const noActivity = earliest.length === 0 && explorerSnapshot.totalTx === 0 &&
+    hasTwabTransferHistory(indexer.coverage) && positionHistory.complete;
+  const validTwabPeriod = Number.isFinite(timelineStart) && timelineStart < twabEndTimestamp;
+  const archive = validTwabPeriod && indexer.coverage.tokens ? createPositionArchive(deadline - 20_000) : null;
+  const nftLedger = buildPositionIntervals(wallet, positionHistory.transfers, timelineStart, twabEndTimestamp);
+  const positionContracts = new Set(nftLedger.intervals.map((position) => position.contract));
+  const positionChanges = new Map<string, Array<{ time: number; block: number }>>();
+  for (const row of rawActivities) {
+    if (row.type !== "normal_tx" || !row.to || !positionContracts.has(row.to) || row.from !== wallet || row.blockNumber <= 0 ||
+      ["0x095ea7b3", "0xa22cb465"].includes(row.methodId ?? "")) continue;
+    const changes = positionChanges.get(row.to) ?? [];
+    changes.push({ time: row.timestamp, block: row.blockNumber });
+    positionChanges.set(row.to, changes);
+  }
+  const emptyExposures: Exposure[] = [];
+  const [lp, accountPositions] = archive ? await Promise.all([
+    safe(() => valuePositionIntervals(nftLedger.intervals, archive, priceContext, warmup, positionChanges),
+      { exposures: emptyExposures, gaps: { "LP valuation": 1 } as Record<string, number>, samples: 0 }),
+    safe(() => buildArchivedAccountPositions({
+      wallet, archive, start: timelineStart, end: twabEndTimestamp, activities: rawActivities, priceContext, warmup,
+      includeNative: rawActivities.some((row) => row.type === "native_transfer" || row.type === "internal_transfer" ||
+        (row.type === "normal_tx" && row.from === wallet)),
+    }), { exposures: emptyExposures, gaps: { "Account valuation": 1 } as Record<string, number>, skippedLedger: new Set<string>() }),
+  ]) : [
+    { exposures: emptyExposures, gaps: {} as Record<string, number>, samples: 0 },
+    { exposures: emptyExposures, gaps: {} as Record<string, number>, skippedLedger: new Set<string>() },
+  ];
+  const exposures = [...lp.exposures, ...accountPositions.exposures];
+  const timeline = validTwabPeriod && indexer.coverage.tokens
+    ? await safe(() => buildPortfolioTimeline({
+      wallet, activities: rawActivities, startTimestamp: timelineStart,
+      endTimestamp: twabEndTimestamp, priceContext, warmup,
+      nativeFeesComplete: indexer.coverage.fees, allowPartial: true, skipAssets: accountPositions.skippedLedger,
+    }), null)
+    : null;
+  const twabCoverageGaps = { ...accountPositions.gaps, ...lp.gaps };
+  const twabWarnings: string[] = [];
+  if (!completeTwabHistory || !positionHistory.complete) twabWarnings.push("Some wallet or LP history could not be verified.");
+  if (!indexer.coverage.tokens) twabWarnings.push("HyperEVM TWAB unavailable: the wallet token history is incomplete.");
+  if (!indexer.tokenPrecisionComplete) twabWarnings.push("Some tokens could not be included because their on-chain precision is unknown.");
+  if (nftLedger.unsupported.length) twabWarnings.push("Some NFT positions or custody contracts are not supported.");
+  if (Object.keys(twabCoverageGaps).length || timeline?.reason) twabWarnings.push("Some balances or positions could not be valued for the full period.");
+  if (timeline?.excludedAssets.some((asset) => !accountPositions.skippedLedger.has(asset))) twabWarnings.push("Some token balances or historical prices were missing.");
 
   const volumeResult = await volumeResultPromise;
   const volume = volumeResult?.volume ?? {
@@ -262,25 +312,37 @@ export const buildHevmDashboardStats = async (wallet: string): Promise<HevmDashb
     totalBridgeVolumeUsd: 0,
   };
 
-  const twab = calculateTwabUsd(timeline.segments);
+  const walletSegments = timeline?.segments ?? [];
+  const hasMeaningfulPositions = walletSegments.some((segment) => segment.positions.length > 0) || exposures.length > 0;
+  const twabSegments = validTwabPeriod && hasMeaningfulPositions
+    ? addExposuresToTimeline(walletSegments, exposures, timelineStart, twabEndTimestamp)
+    : [];
+  if (!twabSegments.length && !noActivity && indexer.coverage.tokens) {
+    twabWarnings.push("HyperEVM TWAB unavailable: no verified historical positions could be valued.");
+  }
+  const twab = calculateTwabUsd(twabSegments);
+  const twabByProtocol: Record<string, number> = Object.create(null);
+  if (walletSegments.length && twab.durationSeconds > 0) {
+    twabByProtocol["Wallet ERC-20"] = walletSegments.reduce((area, s) => area + s.contribution, 0) / twab.durationSeconds;
+  }
+  for (const e of exposures) {
+    const protocol = e.position.protocol;
+    if (twab.durationSeconds > 0) {
+      twabByProtocol[protocol] = (twabByProtocol[protocol] ?? 0)
+        + e.position.valueUsd * (e.end - e.start) / twab.durationSeconds;
+    }
+  }
   const contracts = calculateUniqueContracts(rawActivities, wallet);
   const activePeriods = calculateActivePeriods(rawActivities);
-  const walletAge = calculateWalletAge(rawActivities);
   const txCounts = calculateTxCounts(rawActivities, wallet);
   const normalTxCount = new Set(
     rawActivities.filter((activity) => activity.type === "normal_tx").map((activity) => activity.txHash)
   ).size;
   const explorerTotalTxCount = explorerSnapshot.totalTx || indexer.normalTotal || 0;
-  const walletAgeWithExplorer =
-    explorerSnapshot.firstSeenTimestamp > 0 &&
-    (walletAge.firstSeenTimestamp <= 0 || explorerSnapshot.firstSeenTimestamp < walletAge.firstSeenTimestamp)
-      ? {
-          firstSeenTimestamp: explorerSnapshot.firstSeenTimestamp,
-          ageSeconds: Math.max(0, now - explorerSnapshot.firstSeenTimestamp),
-          ageDays: Math.floor(Math.max(0, now - explorerSnapshot.firstSeenTimestamp) / 86400),
-        }
-      : walletAge;
-  const feePriceContext = await createPriceContext();
+  const ageSeconds = Number.isFinite(timelineStart) ? Math.max(0, now - timelineStart) : 0;
+  const walletAgeWithExplorer = { firstSeenTimestamp: Number.isFinite(timelineStart) ? timelineStart : 0,
+    ageSeconds, ageDays: Math.floor(ageSeconds / 86400) };
+  const feePriceContext = await createPriceContext({ deadlineMs: deadline });
   const feeRows = rawActivities.filter((row) => row.type === "normal_tx" && row.from === wallet && (row.feeNative ?? 0) > 0);
   await feePriceContext.warmup(feeRows.map((row) => ({ token: "HYPE", timestamp: row.timestamp })));
   let missingFeePrices = false;
@@ -293,7 +355,10 @@ export const buildHevmDashboardStats = async (wallet: string): Promise<HevmDashb
     return price.priceUsd;
   });
   const missingVolumePrices = Boolean(volumeResult?.unpricedVolumeTokens.length);
-  const partial = Object.values(indexer.coverage).some((available) => !available) || !volumeResult || missingFeePrices || missingVolumePrices;
+  const volumePartial = !indexer.coverage.normal || !indexer.coverage.tokens || !volumeResult ||
+    !indexer.tokenPrecisionComplete || missingVolumePrices || Boolean(volumeResult?.usedCurrentVolumePrice);
+  const feesPartial = !indexer.coverage.fees || missingFeePrices;
+  const partial = volumePartial || feesPartial || !indexer.coverage.internal || !positionHistory.complete;
   if (missingFeePrices) indexer.warnings.push("Historical HYPE prices are missing for some fees.");
   if (!volumeResult) indexer.warnings.push("HyperEVM volume could not be calculated.");
   if (missingVolumePrices) indexer.warnings.push("Unpriced token transfers were excluded from HyperEVM volume.");
@@ -335,10 +400,10 @@ export const buildHevmDashboardStats = async (wallet: string): Promise<HevmDashb
     chainId: 999,
     startTime: twab.startTime || walletAgeWithExplorer.firstSeenTimestamp || now,
     endTime: twab.endTime || twabEndTimestamp,
-    twabUsd: timeline.segments.length ? twab.twabUsd : null,
-    twabSegments: timeline.segments,
-    currentPortfolioUsd: timeline.currentPortfolioUsd,
-    currentPositions: timeline.currentPositions,
+    twabUsd: noActivity ? 0 : twabSegments.length && indexer.coverage.tokens ? twab.twabUsd : null,
+    twabSegments,
+    currentPortfolioUsd: twabSegments.at(-1)?.totalUsd ?? 0,
+    currentPositions: twabSegments.at(-1)?.positions ?? [],
     volume,
     contracts,
     activePeriods,
@@ -348,11 +413,11 @@ export const buildHevmDashboardStats = async (wallet: string): Promise<HevmDashb
     feesPaidUsd: feesPaidUsd > 0 || (indexer.coverage.fees && !missingFeePrices) ? feesPaidUsd : null,
     volumePoints: volumeResult ? volumePoints : [],
     debug: {
-      ignoredTokens: [...ignoredTokens, ...(volumeResult?.unpricedVolumeTokens ?? [])],
-      unknownContracts,
-      unclassifiedActivities: unclassified,
-      priceErrors,
-      dataSourcesUsed: [...new Set([...indexer.dataSourcesUsed, "defillama:protocols", "defillama:prices", "rpc:eth_call"])],
+      ignoredTokens: [...ignoredTokens.slice(0, 100), ...(volumeResult?.unpricedVolumeTokens.slice(0, 100) ?? [])],
+      unknownContracts: unknownContracts.slice(0, 100),
+      unclassifiedActivities: unclassified.slice(0, 100),
+      priceErrors: priceErrors.slice(0, 100),
+      dataSourcesUsed: [...new Set([...indexer.dataSourcesUsed, "defillama:protocols", "defillama:prices"])],
       confidenceScore,
       volumeBreakdownByCategory: {
         total: volume.totalVolumeUsd,
@@ -377,17 +442,29 @@ export const buildHevmDashboardStats = async (wallet: string): Promise<HevmDashb
       twabSummary: {
         durationSeconds: twab.durationSeconds,
         area: twab.area,
-        segmentCount: timeline.segments.length,
+        segmentCount: twabSegments.length,
+        excludedAssets: timeline?.excludedAssets.filter((asset) => !accountPositions.skippedLedger.has(asset)) ?? [],
+        warnings: twabWarnings,
+        byProtocol: twabByProtocol,
+        lpIntervals: nftLedger.intervals.length,
+        lpSamples: lp.samples,
+        missingSamples: twabCoverageGaps,
+        unsupportedContracts: nftLedger.unsupported,
       },
       indexer: {
         warnings: indexer.warnings,
         errors: indexer.errors,
         partial,
+        coverage: indexer.coverage,
+        noActivity,
+        volumePartial,
+        feesPartial,
+        tokenPrecisionComplete: indexer.tokenPrecisionComplete,
       },
     },
   };
 
-  if (!partial) hevmStatsCache.set(cacheKey, {
+  if (!partial && !twabWarnings.length) hevmStatsCache.set(cacheKey, {
     value: result,
     expiresAtMs: nowMs + HEVM_STATS_CACHE_TTL_MS,
   });

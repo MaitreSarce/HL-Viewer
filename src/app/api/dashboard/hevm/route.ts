@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { fetchHevmStatsFromApi } from "@/lib/dashboard/hevm";
 import { isEvmAddress, normalizeAddress } from "@/lib/dashboard/shared";
+import { HevmHistoryUnavailableError } from "@/lib/hevm/service";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
@@ -26,11 +27,18 @@ export async function GET(request: NextRequest) {
       },
     });
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Unable to load HEVM stats.";
+    const unavailable = error instanceof HevmHistoryUnavailableError;
+    const code = unavailable ? "HEVM_HISTORY_UNAVAILABLE" : "HEVM_INTERNAL_ERROR";
+    console.warn("[hevm-dashboard]", code);
     return NextResponse.json(
-      { error: message },
       {
-        status: 502,
+        code,
+        error: unavailable
+          ? error.message
+          : "Unable to load HyperEVM stats. Trading and Unit Bridge are unaffected by this error.",
+      },
+      {
+        status: unavailable ? 503 : 500,
         headers: {
           "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
           Pragma: "no-cache",

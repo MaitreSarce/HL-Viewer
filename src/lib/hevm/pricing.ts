@@ -3,6 +3,7 @@ import { PriceContext, PriceResult } from "@/lib/hevm/types";
 const DEFILLAMA_COINS_CURRENT = "https://coins.llama.fi/prices/current";
 const DEFILLAMA_HIST = "https://coins.llama.fi/prices/historical";
 const DEFILLAMA_BATCH_HIST = "https://coins.llama.fi/batchHistorical";
+const DEFILLAMA_CHART = "https://coins.llama.fi/chart";
 const HYPERLIQUID_INFO_URL = "https://api.hyperliquid.xyz/info";
 const COINGECKO_SIMPLE = "https://api.coingecko.com/api/v3/simple/price";
 const COINGECKO_HISTORY = "https://api.coingecko.com/api/v3/coins/hyperliquid/history";
@@ -34,6 +35,7 @@ const HYPERLIQUID_CANDLE_SYMBOLS = new Map<string, string>([
   ["HYPE", "HYPE"],
   ["WHYPE", "HYPE"],
 ]);
+const WRAPPED_HYPE = "0X5555555555555555555555555555555555555555";
 
 type HyperliquidSpotContext = {
   symbolToCurrentUsd: Map<string, number>;
@@ -119,6 +121,8 @@ const toCoinGeckoDateParam = (timestampSec: number) => {
 
 type PriceContextOptions = {
   legacyVolumeMode?: boolean;
+  twabMode?: boolean;
+  deadlineMs?: number;
 };
 
 export const createPriceContext = async (options: PriceContextOptions = {}): Promise<{
@@ -152,8 +156,10 @@ export const createPriceContext = async (options: PriceContextOptions = {}): Pro
   };
 
   const safeFetchJson = async (url: string, init?: RequestInit) => {
+    const remaining = (options.deadlineMs ?? Infinity) - Date.now();
+    if (remaining <= 0) return null;
     const controller = new AbortController();
-    const t = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+    const t = setTimeout(() => controller.abort(), Math.min(FETCH_TIMEOUT_MS, remaining));
     try {
       const response = await fetch(url, { cache: "no-store", ...init, signal: controller.signal });
       if (!response.ok) return null;
@@ -323,7 +329,7 @@ export const createPriceContext = async (options: PriceContextOptions = {}): Pro
       const candles = Array.isArray(payload) ? payload : [];
       for (const candle of candles) {
         const t = Math.floor(Number(candle?.t ?? 0) / 1000);
-        const close = Number(candle?.c ?? 0);
+        const close = Number((options.twabMode ? candle?.o : candle?.c) ?? 0);
         if (!Number.isFinite(t) || t <= 0 || !Number.isFinite(close) || close <= 0) continue;
         prices.set(bucketTimestamp(t), close);
       }
@@ -338,14 +344,16 @@ export const createPriceContext = async (options: PriceContextOptions = {}): Pro
     if (!coin) return null;
     const dayStart = bucketTimestamp(timestamp);
     const prices = await getHyperliquidDailyCandles(coin);
-    let close = prices.get(dayStart) ?? null;
+    let priceDay = dayStart;
+    let close = prices.get(priceDay) ?? null;
     if (close === null) {
       const prior = [...prices.keys()].filter((t) => t <= dayStart).sort((a, b) => b - a)[0];
       close = prior ? prices.get(prior) ?? null : null;
+      if (prior) priceDay = prior;
     }
     const priceUsd = Number(close ?? 0);
     if (!Number.isFinite(priceUsd) || priceUsd <= 0) return null;
-    return { token, timestamp: dayStart, priceUsd, source: "onchain" };
+    return { token, timestamp: options.twabMode ? priceDay : dayStart, priceUsd, source: "onchain" };
   };
 
   const lookupDeadline = Date.now() + 55_000;
@@ -354,9 +362,11 @@ export const createPriceContext = async (options: PriceContextOptions = {}): Pro
 
     const input = normalizeToken(token || "HYPE");
     let symbol = input;
-    if (isAddress(input)) {
+    if (options.twabMode && input === WRAPPED_HYPE) {
+      symbol = "WHYPE";
+    } else if (isAddress(input)) {
       const mapped = addressToSymbol.get(input.toLowerCase());
-      if (mapped) symbol = mapped;
+      if (mapped && (!options.twabMode || (isStableLikeSymbol(mapped) && mapped !== "LIMUSD"))) symbol = mapped;
     } else {
       const alias = aliasByToken.get(aliasKey(input)) || aliasByToken.get(input);
       if (alias) symbol = alias;
@@ -370,6 +380,16 @@ export const createPriceContext = async (options: PriceContextOptions = {}): Pro
       const result: PriceResult = { token: symbol, timestamp: ts, priceUsd: 1, source: "stablecoin" };
       cache.set(key, result);
       return result;
+    }
+
+    if (options.twabMode) {
+      const historical = await resolveViaHyperliquidCandles(symbol, ts);
+      if (historical && ts - historical.timestamp <= 3 * 86400) {
+        cache.set(key, historical);
+        return historical;
+      }
+      pushIgnored(symbol, ts);
+      return { token: symbol, timestamp: ts, priceUsd: null, source: "missing" };
     }
 
     if (permanentlyMissingTokens.has(symbol) || Date.now() > lookupDeadline) {
@@ -472,14 +492,63 @@ export const createPriceContext = async (options: PriceContextOptions = {}): Pro
     const dedup = new Map<string, { token: string; timestamp: number }>();
     for (const entry of entries) {
       const rawToken = normalizeToken(entry.token || "HYPE");
-      const token = isAddress(rawToken)
-        ? (addressToSymbol.get(rawToken.toLowerCase()) ?? rawToken)
-        : (aliasByToken.get(aliasKey(rawToken)) ?? aliasByToken.get(rawToken) ?? rawToken);
+      let token = aliasByToken.get(aliasKey(rawToken)) ?? aliasByToken.get(rawToken) ?? rawToken;
+      if (isAddress(rawToken)) {
+        const mapped = addressToSymbol.get(rawToken.toLowerCase());
+        token = mapped && (!options.twabMode || (isStableLikeSymbol(mapped) && mapped !== "LIMUSD")) ? mapped : rawToken;
+      }
+      if (options.twabMode && rawToken === WRAPPED_HYPE) token = "WHYPE";
       const timestamp = bucketTimestamp(entry.timestamp);
       dedup.set(`${token}:${timestamp}`, { token, timestamp });
     }
 
-    const sample = [...dedup.values()].slice(0, legacyVolumeMode ? 500 : 2000);
+    const entriesToPrice = [...dedup.values()];
+    if (options.twabMode) {
+      const byWindow = new Map<number, Map<string, number[]>>();
+      const windowSeconds = 120 * 86400;
+      for (const { token, timestamp } of entriesToPrice) {
+        if (isStableLikeSymbol(token) || cache.has(`${token}:${timestamp}`)) continue;
+        const bucket = Math.floor(timestamp / windowSeconds) * windowSeconds;
+        const tokens = byWindow.get(bucket) ?? new Map<string, number[]>();
+        const times = tokens.get(token) ?? [];
+        times.push(timestamp);
+        tokens.set(token, times);
+        byWindow.set(bucket, tokens);
+      }
+      const chartJobs = [...byWindow.values()].flatMap((tokens) => {
+        const jobs: Array<Array<[string, number[]]>> = [];
+        const rows = [...tokens.entries()];
+        for (let i = 0; i < rows.length; i += 4) jobs.push(rows.slice(i, i + 4));
+        return jobs;
+      });
+      const deadline = Math.min(Date.now() + 42_000, options.deadlineMs ?? Infinity);
+      for (let i = 0; i < Math.min(chartJobs.length, 200) && Date.now() < deadline; i += 8) {
+        await Promise.all(chartJobs.slice(i, i + 8).map(async (batch) => {
+          const requested = batch.flatMap(([, times]) => times);
+          const start = Math.min(...requested);
+          const span = (Math.max(...requested) - start) / 86400 + 1;
+          // DeFiLlama limits the aggregate point count across coins.
+          const keys = batch.map(([token]) => toCoinKeys(token)[0]).join(",");
+          const payload = await safeFetchJson(`${DEFILLAMA_CHART}/${keys}?start=${start}&span=${span}&period=1d&searchWidth=12h`);
+          const series = (payload as { coins?: Record<string, { prices?: Array<{ timestamp: number; price: number }> }> } | null)?.coins;
+          for (const [token, times] of batch) {
+            const nearest = new Map<number, { timestamp: number; price: number }>();
+            for (const point of series?.[toCoinKeys(token)[0]]?.prices ?? []) {
+              if (!Number.isFinite(point.timestamp) || !Number.isFinite(point.price) || point.price <= 0) continue;
+              const time = Math.round(point.timestamp / 86400) * 86400;
+              const current = nearest.get(time);
+              if (!current || Math.abs(point.timestamp - time) < Math.abs(current.timestamp - time)) nearest.set(time, point);
+            }
+            for (const time of times) {
+              const p = nearest.get(time);
+              if (p) cache.set(`${token}:${time}`, { token, timestamp: p.timestamp, priceUsd: p.price, source: "defillama" });
+            }
+          }
+        }));
+      }
+      return;
+    }
+    const sample = entriesToPrice.slice(0, legacyVolumeMode ? 500 : 2000);
     if (sample.length === 0) return;
 
     // The batch endpoint returns a series per coin, not one price for the whole interval.
@@ -525,4 +594,4 @@ export const createPriceContext = async (options: PriceContextOptions = {}): Pro
   };
 };
 
-export const createLegacyVolumePriceContext = () => createPriceContext({ legacyVolumeMode: true });
+export const createLegacyVolumePriceContext = (deadlineMs?: number) => createPriceContext({ legacyVolumeMode: true, deadlineMs });

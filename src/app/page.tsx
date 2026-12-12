@@ -57,14 +57,15 @@ type TradingData = {
 type HevmData = {
   stats: {
     twab: number | null;
-    volume: number;
+    volume: number | null;
     feesPaid: number | null;
     contractsCount: number;
     activeDays: number;
     activeMonths: number;
     sinceFirstTx: { days: number; months: number; years: number };
-    totalTxCount: number;
-    initiatedTxCount: number;
+    totalTxCount: number | null;
+    initiatedTxCount: number | null;
+    firstTxTime?: number | null;
     charts: {
       volume: Record<"day" | "week" | "month" | "year", Array<{ period: string; volume: number }>>;
       twab: Record<"day" | "week" | "month" | "year", Array<{ period: string; twab: number }>>;
@@ -72,6 +73,12 @@ type HevmData = {
   };
   meta: {
     warnings: string[];
+    twabWarnings?: string[];
+    noActivity?: boolean;
+    volumePartial?: boolean;
+    feesPartial?: boolean;
+    normalHistoryPartial?: boolean;
+    totalTxCountPartial?: boolean;
     truncated?: boolean;
     debug?: Record<string, unknown>;
   };
@@ -565,7 +572,7 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
   const tradingWarnings = useMemo(() => trading?.meta?.warnings ?? [], [trading]);
   const hevmWarnings = useMemo(() => hevm?.meta?.warnings ?? [], [hevm]);
   const unitWarnings = useMemo(() => unitBridge?.meta?.warnings ?? [], [unitBridge]);
-  const walletAgeDays = hevm?.stats?.sinceFirstTx?.days ?? null;
+  const walletAgeDays = hevm?.stats.firstTxTime ? hevm.stats.sinceFirstTx.days : null;
   const trimmedAddress = address.trim();
   const sharePath = trimmedAddress ? `/wallet/${encodeURIComponent(trimmedAddress)}` : "";
   const canContinueApiScan = Boolean(
@@ -1465,28 +1472,36 @@ export default function Home({ initialAddress = "" }: { initialAddress?: string 
             <>
               {hevm.meta.truncated ? (
                 <p className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
-                  HyperEVM coverage is partial. Some totals may be understated. See the source warnings below.
+                  HyperEVM coverage is partial. Some metrics are incomplete or estimated. See the source warnings below.
                 </p>
               ) : null}
+              {hevm.meta.noActivity ? <p className="text-sm text-slate-600">No HyperEVM activity found for this address.</p> : null}
               <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
                 <ZoneCard
                   title="HEVM Activity"
                   rows={[
-                    { label: "Estimated TWAB (USD)", value: formatTwabWithAge(hevm.stats.twab, walletAgeDays, "usd") },
-                    { label: "Volume", value: formatUsd(hevm.stats.volume) },
-                    { label: "Fees paid", value: hevm.stats.feesPaid === null ? "N/A" : formatUsd(hevm.stats.feesPaid) },
+                    { label: hevm.meta.twabWarnings?.length ? "Partial TWAB (USD)" : "Estimated TWAB (USD)", value: formatTwabWithAge(hevm.stats.twab, walletAgeDays, "usd") },
+                    { label: hevm.meta.volumePartial ? "Volume (partial or estimated)" : "Volume", value: hevm.stats.volume === null ? "N/A" : formatUsd(hevm.stats.volume) },
+                    { label: hevm.meta.feesPartial ? "Fees paid (partial)" : "Fees paid", value: hevm.stats.feesPaid === null ? "N/A" : formatUsd(hevm.stats.feesPaid) },
                     { label: "Unique destinations and token contracts", value: formatNum(hevm.stats.contractsCount) },
                     { label: "Different active days", value: formatNum(hevm.stats.activeDays) },
                     { label: "Different active months", value: formatNum(hevm.stats.activeMonths) },
                     {
                       label: "Since first tx",
-                      value: `${hevm.stats.sinceFirstTx.days}d / ${hevm.stats.sinceFirstTx.months}m / ${hevm.stats.sinceFirstTx.years}y`,
+                      value: hevm.stats.firstTxTime
+                        ? `${hevm.stats.sinceFirstTx.days}d / ${hevm.stats.sinceFirstTx.months}m / ${hevm.stats.sinceFirstTx.years}y` : "N/A",
                     },
-                    { label: "Total tx (explorer-style)", value: formatNum(hevm.stats.totalTxCount) },
-                    { label: "Initiated tx (wallet actions)", value: formatNum(hevm.stats.initiatedTxCount) },
+                    { label: hevm.meta.totalTxCountPartial ? "Total tx (partial)" : "Total tx (explorer-style)", value: hevm.stats.totalTxCount === null ? "N/A" : formatNum(hevm.stats.totalTxCount) },
+                    { label: hevm.meta.normalHistoryPartial ? "Initiated tx (partial)" : "Initiated tx (wallet actions)", value: hevm.stats.initiatedTxCount === null ? "N/A" : formatNum(hevm.stats.initiatedTxCount) },
                   ]}
                 />
               </div>
+              {hevm.meta.twabWarnings?.length ? (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+                  <p className="font-semibold">TWAB coverage</p>
+                  {hevm.meta.twabWarnings.map((warning) => <p key={warning}>{warning}</p>)}
+                </div>
+              ) : null}
               <div className="grid gap-4 md:grid-cols-2">
                 <HistogramCard
                   title={`HEVM Volume (${histGranularity})`}

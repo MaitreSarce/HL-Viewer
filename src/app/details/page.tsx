@@ -120,20 +120,20 @@ export default function DetailsPage() {
 
       <Block title="HEVM">
         <p>
-          Source: Etherscan V2 when configured with HyperEVM access, or hl.eco indexed activity and HyperEVMScan transaction pages.
+          Source: Etherscan V2 when configured, otherwise hl.eco with a HypurrTrace fallback and HyperEVMScan transaction pages.
           The dashboard flags partial history and missing prices.
         </p>
 
         <Metric
           name="TWAB"
-          explanation="Computed as exact-time integration `sum(valueUSD * duration) / totalDuration` using the protocol-aware reliable flow model. Transfers are grouped by transaction, reliable USD entries are added, reliable USD exits are subtracted, and partially priced bidirectional txs are ignored. HYPE is valued with historical Hyperliquid candles when available, Unit assets use their underlying historical prices, and current-price fallbacks are only used for recognized liquid assets when no historical source is available."
+          explanation="Integrates funded wallet balances, supported liquidity positions and supported vault shares minus identifiable lending debts. Uses historical daily prices and HyperEVM archive reads at ownership or balance events and regular checkpoints. No current price is applied to past balances."
         />
         <p className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-sm font-medium text-red-700">
-          HEVM TWAB is a best-effort conservative estimate. Open LP positions may temporarily lower the TWAB because
-          deposited assets leave the wallet and the LP position may not always be fully valued until it is closed or
-          partially withdrawn. Lending is treated as net exposure when possible, receipt/vault/LST/LP tokens are valued
-          only when reliable pricing or conversion data exists, and tokens without reliable prices are ignored to avoid
-          inflated results from partially understood DeFi flows.
+          Supported concentrated liquidity positions use their ranges and underlying prices; supported Liquidity Book positions use
+          the wallet share of each bin. An NFT held in a recognized gauge remains attributed to the wallet.
+          Vault share conversions replace the receipt valuation rather than adding to it.
+          Historical checkpoints approximate changes between reads. Some gauges, protocol-internal positions and debts are not yet
+          supported. A partial estimate is not necessarily a lower bound. See HEVM Debug for missing prices, samples and contracts.
         </p>
         <Metric
           name="Volume (USD)"

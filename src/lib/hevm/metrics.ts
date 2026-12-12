@@ -305,9 +305,9 @@ export const calculateWalletAge = (activities: RawActivity[]) => {
     .map((a) => a.timestamp)
     .filter((t) => Number.isFinite(t) && t > 0)
     .sort((a, b) => a - b);
-  const firstSeenTimestamp = validTs[0] ?? now;
+  const firstSeenTimestamp = validTs[0] ?? 0;
 
-  const ageSeconds = Math.max(0, now - firstSeenTimestamp);
+  const ageSeconds = firstSeenTimestamp > 0 ? Math.max(0, now - firstSeenTimestamp) : 0;
   const ageDays = Math.floor(ageSeconds / 86400);
   return { firstSeenTimestamp, ageSeconds, ageDays };
 };
